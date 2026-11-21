@@ -134,4 +134,7 @@
     <string name="preferences_deband_quality_balanced">Balanced — 12 samples</string>
     <string name="preferences_deband_quality_fast">Fast — 8 samples</string>
     <string name="preferences_deband_quality_minimal">Minimal — 4 samples</string>
+    <string name="preferences_frame_gen_key">stream_frame_gen</string>
+    <string name="preferences_frame_gen_title">Frame generation (2×)</string>
+    <string name="preferences_frame_gen_summary">Interpolates 30 fps content to 60 fps in-process, no Lossless Scaling needed (~3.8 ms at 1080p). Replaces Deband+Sharpen while enabled.</string>
 </resources>

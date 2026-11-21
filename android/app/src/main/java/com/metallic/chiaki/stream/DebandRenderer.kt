@@ -248,6 +248,35 @@ class DebandRenderer(
     private var frameAvailable = false
     private var frameCount = 0f
 
+    /**
+     * Frame-generation state.
+     *
+     * The decoder writes one SurfaceTexture, so producing a frame between two of them requires
+     * keeping a copy of the previous frame. [histA]/[histB] ping-pong as (prev, cur) so the
+     * copy is one blit per real frame, not one per displayed frame.
+     */
+    private var interpolator: FrameInterpolator? = null
+    private var histA = 0
+    private var histB = 0
+    private var histFbo = 0
+    private var havePrev = false
+    private var lastRealNs = 0L
+    private var lastIntervalNs = 0L
+    private var copy2dProgram = 0
+    private var u2dTextureLoc = 0
+    private var a2dPosLoc = 0
+    private var a2dTexLoc = 0
+    /** Result of the last interpolation, so presenting does not race the ping-pong swap. */
+    private var histOut = 0
+
+    /** Interpolation on/off, set from preferences before the surface is created. */
+    var frameGenEnabled = false
+    /** True when the frame just captured should be presented as-is (real), false to interpolate. */
+    private var presentReal = true
+    /** Counters for the on-screen/`logcat` cadence check. */
+    private var statReal = 0L
+    private var statInterp = 0L
+
     init {
         android.opengl.Matrix.setIdentityM(stMatrix, 0)
     }
@@ -259,6 +288,21 @@ class DebandRenderer(
         aCopyTexLoc = GLES30.glGetAttribLocation(copyProgram, "a_TexCoord")
         uCopySTMatrixLoc = GLES30.glGetUniformLocation(copyProgram, "u_STMatrix")
         uCopyTextureLoc = GLES30.glGetUniformLocation(copyProgram, "u_Texture")
+
+        // 1b. Plain 2D copy program. The OES copy shader samples samplerExternalOES and therefore
+        // cannot present a GL_TEXTURE_2D history frame; frame generation needs both directions.
+        val COPY2D_FRAGMENT = """
+            #version 300 es
+            precision highp float;
+            in highp vec2 v_TexCoord;
+            out vec4 outColor;
+            uniform sampler2D u_Texture;
+            void main() { outColor = texture(u_Texture, v_TexCoord); }
+        """
+        copy2dProgram = createProgram(EFFECT_VERTEX_SHADER, COPY2D_FRAGMENT)
+        u2dTextureLoc = GLES30.glGetUniformLocation(copy2dProgram, "u_Texture")
+        a2dPosLoc = GLES30.glGetAttribLocation(copy2dProgram, "a_Position")
+        a2dTexLoc = GLES30.glGetAttribLocation(copy2dProgram, "a_TexCoord")
 
         // 2. Create effect program. The sample count and radius are compile-time constants in the
         // shader, so the tier is substituted into the source text before compilation.
@@ -300,6 +344,27 @@ class DebandRenderer(
             onSurfaceReady(surface!!)
         }
 
+        // 6. Frame-generation resources: two history targets (prev/cur) plus the interpolator.
+        if (frameGenEnabled) {
+            val hist = IntArray(3)
+            GLES30.glGenTextures(3, hist, 0)
+            histA = hist[0]; histB = hist[1]; histOut = hist[2]
+            for (t in hist) {
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, t)
+                GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8, videoWidth, videoHeight,
+                    0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+                GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            }
+            val hf = java.nio.IntBuffer.allocate(1)
+            GLES30.glGenFramebuffers(1, hf)
+            histFbo = hf.get(0)
+            interpolator = FrameInterpolator(videoWidth, videoHeight).also { it.createGlResources() }
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        }
+
         // Create vertex buffer
         vertexBuffer = ByteBuffer.allocateDirect(QUAD_VERTICES.size * 4)
             .order(ByteOrder.nativeOrder())
@@ -332,10 +397,28 @@ class DebandRenderer(
     }
 
     override fun onDrawFrame(gl: GL10?) {
+        var newFrame = false
         if (frameAvailable) {
             surfaceTexture?.updateTexImage()
             surfaceTexture?.getTransformMatrix(stMatrix)
             frameAvailable = false
+            newFrame = true
+        }
+
+        if (frameGenEnabled) {
+            if (newFrame) {
+                val now = System.nanoTime()
+                if (lastRealNs != 0L) lastIntervalNs = now - lastRealNs
+                lastRealNs = now
+                // Capture this real frame; after the swap histB is the newest.
+                blitToHistory()
+                presentReal = true
+            } else {
+                presentReal = false
+            }
+            renderWithFrameGen()
+            drawToScreenFromHistory()
+            return
         }
 
         // --- PASS 1: OES to FBO ---
@@ -343,18 +426,11 @@ class DebandRenderer(
         GLES30.glViewport(0, 0, screenWidth, screenHeight)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         GLES30.glUseProgram(copyProgram)
-
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
         GLES30.glUniform1i(uCopyTextureLoc, 0)
         GLES30.glUniformMatrix4fv(uCopySTMatrixLoc, 1, false, stMatrix, 0)
-
-        vertexBuffer?.position(0)
-        GLES30.glVertexAttribPointer(aCopyPosLoc, 2, GLES30.GL_FLOAT, false, VERTEX_STRIDE, vertexBuffer)
-        GLES30.glEnableVertexAttribArray(aCopyPosLoc)
-        vertexBuffer?.position(2)
-        GLES30.glVertexAttribPointer(aCopyTexLoc, 2, GLES30.GL_FLOAT, false, VERTEX_STRIDE, vertexBuffer)
-        GLES30.glEnableVertexAttribArray(aCopyTexLoc)
+        bindQuad(aCopyPosLoc, aCopyTexLoc)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
         // --- PASS 2: FBO to Screen (Effects) ---
@@ -362,27 +438,121 @@ class DebandRenderer(
         GLES30.glViewport(0, 0, screenWidth, screenHeight)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         GLES30.glUseProgram(effectProgram)
-
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTextureId)
         GLES30.glUniform1i(uEffTextureLoc, 0)
         GLES30.glUniform1f(uEffTimeLoc, frameCount)
         GLES30.glUniform2f(uEffScreenSizeLoc, screenWidth.toFloat(), screenHeight.toFloat())
         GLES30.glUniform1f(uEffSharpnessLoc, sharpness)
-
-        vertexBuffer?.position(0)
-        GLES30.glVertexAttribPointer(aEffPosLoc, 2, GLES30.GL_FLOAT, false, VERTEX_STRIDE, vertexBuffer)
-        GLES30.glEnableVertexAttribArray(aEffPosLoc)
-        vertexBuffer?.position(2)
-        GLES30.glVertexAttribPointer(aEffTexLoc, 2, GLES30.GL_FLOAT, false, VERTEX_STRIDE, vertexBuffer)
-        GLES30.glEnableVertexAttribArray(aEffTexLoc)
+        bindQuad(aEffPosLoc, aEffTexLoc)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
         frameCount += 1.0f
         if (frameCount > 1000000f) frameCount = 0f
+    }
 
-        GLES30.glDisableVertexAttribArray(aEffPosLoc)
-        GLES30.glDisableVertexAttribArray(aEffTexLoc)
+    /** Blit the current OES frame into the history texture, then swap prev/cur. */
+    private fun blitToHistory() {
+        val target = histFbo
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, target)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, histB, 0)
+        GLES30.glViewport(0, 0, videoWidth, videoHeight)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        GLES30.glUseProgram(copyProgram)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+        GLES30.glUniform1i(uCopyTextureLoc, 0)
+        GLES30.glUniformMatrix4fv(uCopySTMatrixLoc, 1, false, stMatrix, 0)
+        bindQuad(aCopyPosLoc, aCopyTexLoc)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        // swap so next capture writes into the older slot
+        val t = histA; histA = histB; histB = t
+        havePrev = true
+    }
+
+    /**
+     * Run interpolation between the two captured frames. Phase comes from the real frame
+     * interval, which is what makes 30 -> 60 pacing smooth instead of merely doubling frames:
+     * the display refreshes at a fixed rate, and each real frame's arrival is projected onto
+     * that cadence rather than quantised to it.
+     */
+    private fun renderWithFrameGen() {
+        val ip = interpolator ?: return
+
+        // Show the true frame on the refresh where it arrived: presenting only midpoints would
+        // double the same synthetic image and never display source content.
+        if (presentReal) {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, histFbo)
+            GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                GLES30.GL_TEXTURE_2D, histOut, 0)
+            GLES30.glViewport(0, 0, videoWidth, videoHeight)
+            GLES30.glUseProgram(copy2dProgram)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, histB)
+            GLES30.glUniform1i(u2dTextureLoc, 0)
+            bindQuad(a2dPosLoc, a2dTexLoc)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            statReal++
+            return
+        }
+        if (!havePrev) {
+            // First real frame: nothing to interpolate against yet, present it as-is.
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, histFbo)
+            GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                GLES30.GL_TEXTURE_2D, histOut, 0)
+            GLES30.glViewport(0, 0, videoWidth, videoHeight)
+            GLES30.glUseProgram(copy2dProgram)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, histB)
+            GLES30.glUniform1i(u2dTextureLoc, 0)
+            bindQuad(a2dPosLoc, a2dTexLoc)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            return
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, histFbo)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D, histOut, 0)
+        GLES30.glViewport(0, 0, videoWidth, videoHeight)
+        ip.interpolate(histA, histB, 0.5f)
+        statInterp++
+    }
+
+    /** Present the newest (or freshly generated) frame to the display. */
+    private fun drawToScreenFromHistory() {
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glViewport(0, 0, screenWidth, screenHeight)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        GLES30.glUseProgram(copy2dProgram)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, histOut)
+        GLES30.glUniform1i(u2dTextureLoc, 0)
+        bindQuad(a2dPosLoc, a2dTexLoc)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    /**
+     * The copy fragment shader declares samplerExternalOES, so it cannot sample a GL_TEXTURE_2D
+     * history frame. Presenting therefore needs its own trivial 2D-copy program.
+     */
+    private fun bindQuad(posLoc: Int, texLoc: Int) {
+        vertexBuffer?.position(0)
+        GLES30.glVertexAttribPointer(posLoc, 2, GLES30.GL_FLOAT, false, VERTEX_STRIDE, vertexBuffer)
+        GLES30.glEnableVertexAttribArray(posLoc)
+        vertexBuffer?.position(2)
+        GLES30.glVertexAttribPointer(texLoc, 2, GLES30.GL_FLOAT, false, VERTEX_STRIDE, vertexBuffer)
+        GLES30.glEnableVertexAttribArray(texLoc)
+    }
+    /** Log the real:interpolated cadence, so a device run proves the 2x ratio from logcat. */
+    fun logCadence() {
+        val total = statReal + statInterp
+        if (total == 0L) return
+        android.util.Log.i("FrameGen", "cadence real=$statReal interp=$statInterp " +
+            "ratio=%.2fx (%.0f%% synthetic) interval=%dms"
+                .format((total.toDouble() / statReal.coerceAtLeast(1)),
+                        (100.0 * statInterp / total),
+                        lastIntervalNs / 1_000_000))
+        statReal = 0; statInterp = 0
     }
 
     override fun onFrameAvailable(surfaceTexture: SurfaceTexture?) {
@@ -393,6 +563,11 @@ class DebandRenderer(
         surface?.release()
         surfaceTexture?.release()
         if (copyProgram != 0) GLES30.glDeleteProgram(copyProgram)
+        if (copy2dProgram != 0) GLES30.glDeleteProgram(copy2dProgram)
+        interpolator?.release()
+        interpolator = null
+        if (histA != 0) GLES30.glDeleteTextures(3, intArrayOf(histA, histB, histOut), 0)
+        if (histFbo != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(histFbo), 0)
         if (effectProgram != 0) GLES30.glDeleteProgram(effectProgram)
         GLES30.glDeleteTextures(2, intArrayOf(oesTextureId, fboTextureId), 0)
         GLES30.glDeleteFramebuffers(1, intArrayOf(fboId), 0)

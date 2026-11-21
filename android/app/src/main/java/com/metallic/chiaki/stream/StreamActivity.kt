@@ -189,7 +189,11 @@ class StreamActivity : AppCompatActivity()
 		val prefs = Preferences(this)
 		viewModel.session.detachSurface()
 
-		if(prefs.debandingEnabled)
+		// Frame generation and Deband+Sharpen both run a fragment shader over the same frames and
+		// cannot both fit a 60 fps budget on Adreno 650, so the GL path serves either/or.
+		val useGl = prefs.debandingEnabled || prefs.frameGenEnabled
+
+		if(useGl)
 		{
 			val profile = viewModel.connectInfo.videoProfile
 			binding.surfaceView.isVisible = false
@@ -203,6 +207,7 @@ class StreamActivity : AppCompatActivity()
 				viewModel.session.attachToSurface(surface)
 			}
 			renderer.sharpness = prefs.sharpnessIntensity
+			renderer.frameGenEnabled = prefs.frameGenEnabled
 			debandRenderer = renderer
 
 			binding.debandSurfaceView.setEGLContextClientVersion(3)
@@ -210,8 +215,9 @@ class StreamActivity : AppCompatActivity()
 			binding.debandSurfaceView.setEGLConfigChooser(8, 8, 8, 8, 0, 0)
 			binding.debandSurfaceView.holder.setFormat(android.graphics.PixelFormat.RGBA_8888)
 			binding.debandSurfaceView.setRenderer(renderer)
-			// CONTINUOUSLY, not WHEN_DIRTY: the shader is time-driven (stochastic deband grain)
-			// and MediaCodec does not call requestRender(), so WHEN_DIRTY would freeze on frame 1.
+			// CONTINUOUSLY, not WHEN_DIRTY: both paths are time-driven and MediaCodec never calls
+			// requestRender(), so WHEN_DIRTY would freeze on frame 1. Frame generation also needs
+			// to draw at the DISPLAY rate, not the stream rate, or it could not add frames.
 			binding.debandSurfaceView.renderMode = android.opengl.GLSurfaceView.RENDERMODE_CONTINUOUSLY
 		}
 		else

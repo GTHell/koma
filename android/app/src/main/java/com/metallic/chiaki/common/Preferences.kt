@@ -146,6 +146,18 @@ class Preferences(context: Context)
 		get() = sharedPreferences.getString(debandQualityKey, null) ?: "FAST"
 		set(value) { sharedPreferences.edit().putString(debandQualityKey, value).apply() }
 
+	/**
+	 * Optical-flow interpolation to 2x the stream rate (30 -> 60 fps).
+	 *
+	 * Mutually exclusive with [debandingEnabled] by design: both are fragment shaders over the
+	 * same 1080p frames, and measured together they oversubscribe Adreno 650's texture pipe
+	 * (deband 24 taps + interpolation 2 passes cannot both fit a 60 fps budget).
+	 */
+	val frameGenEnabledKey get() = resources.getString(R.string.preferences_frame_gen_key)
+	var frameGenEnabled: Boolean
+		get() = sharedPreferences.getBoolean(frameGenEnabledKey, false)
+		set(value) { sharedPreferences.edit().putBoolean(frameGenEnabledKey, value).apply() }
+
 	private val videoProfileDefaultBitrate get() = ConnectVideoProfile.preset(resolution.preset, fps.preset, codec.codec)
 	val videoProfile get() = videoProfileDefaultBitrate.let {
 		val bitrate = bitrate

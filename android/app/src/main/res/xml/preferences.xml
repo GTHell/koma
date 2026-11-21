@@ -97,6 +97,12 @@
             app:entries="@array/deband_quality_entries"
             app:entryValues="@array/deband_quality_values"
             app:defaultValue="FAST"/>
+
+        <SwitchPreference
+            app:key="@string/preferences_frame_gen_key"
+            app:title="@string/preferences_frame_gen_title"
+            app:summary="@string/preferences_frame_gen_summary"
+            app:defaultValue="false"/>
     </PreferenceCategory>
 
     <PreferenceCategory
