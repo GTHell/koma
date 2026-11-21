@@ -15,11 +15,13 @@
     </string-array>
 
     <string-array name="frame_gen_method_entries">
+        <item>@string/preferences_frame_gen_method_off</item>
         <item>@string/preferences_frame_gen_method_flow_fast</item>
         <item>@string/preferences_frame_gen_method_flow_balanced</item>
         <item>@string/preferences_frame_gen_method_rife</item>
     </string-array>
     <string-array name="frame_gen_method_values">
+        <item>OFF</item>
         <item>FLOW_FAST</item>
         <item>FLOW_BALANCED</item>
         <item>RIFE</item>

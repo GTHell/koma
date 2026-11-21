@@ -104,7 +104,7 @@
             app:summary="@string/preferences_frame_gen_method_summary"
             app:entries="@array/frame_gen_method_entries"
             app:entryValues="@array/frame_gen_method_values"
-            app:defaultValue="FLOW_FAST"/>
+            app:defaultValue="OFF"/>
     </PreferenceCategory>
 
     <PreferenceCategory

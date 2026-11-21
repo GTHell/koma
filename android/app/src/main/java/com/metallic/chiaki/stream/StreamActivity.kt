@@ -209,7 +209,9 @@ class StreamActivity : AppCompatActivity()
 			renderer.sharpness = prefs.sharpnessIntensity
 			// Method must be set BEFORE the GL surface is created: onSurfaceCreated chooses the
 		// interpolator from it.
-		prefs.frameGenMethod?.let { renderer.frameGenMethod = it }
+		// Only hand the method over when it actually interpolates: OFF must leave the renderer on
+		// the plain path so no frame-gen resources are ever allocated.
+		prefs.frameGenMethod?.takeIf { it.enabled }?.let { renderer.frameGenMethod = it }
 		renderer.frameGenEnabled = prefs.frameGenEnabled
 			debandRenderer = renderer
 

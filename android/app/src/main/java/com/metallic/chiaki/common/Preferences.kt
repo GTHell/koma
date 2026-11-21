@@ -165,9 +165,11 @@ class Preferences(context: Context)
 		}
 
 	val frameGenEnabledKey get() = resources.getString(R.string.preferences_frame_gen_method_key)
+
+	/** True only when a method that actually interpolates is selected (OFF is not enabled). */
 	var frameGenEnabled: Boolean
-		get() = frameGenMethod != null
-		set(value) { if (!value) frameGenMethod = null }
+		get() = frameGenMethod?.enabled ?: false
+		set(value) { if (!value) frameGenMethod = FrameGenMethod.OFF }
 
 	private val videoProfileDefaultBitrate get() = ConnectVideoProfile.preset(resolution.preset, fps.preset, codec.codec)
 	val videoProfile get() = videoProfileDefaultBitrate.let {

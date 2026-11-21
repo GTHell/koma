@@ -57,6 +57,8 @@ enum class DebandQuality(val samples: Int, val radius: Float, @StringRes val tit
  * driver, so ncnn's Vulkan path itself is healthy.
  */
 enum class FrameGenMethod(@StringRes val title: Int) {
+    /** No interpolation: straight MediaCodec path, zero shader cost, lowest latency. */
+    OFF(R.string.preferences_frame_gen_method_off),
     FLOW_FAST(R.string.preferences_frame_gen_method_flow_fast),
     FLOW_BALANCED(R.string.preferences_frame_gen_method_flow_balanced),
     RIFE(R.string.preferences_frame_gen_method_rife);
@@ -64,8 +66,11 @@ enum class FrameGenMethod(@StringRes val title: Int) {
     /** RIFE cannot build pipelines on this GPU generation; keep it out of the working path. */
     val supported: Boolean get() = this != RIFE
 
+    /** Only OFF and the two flow presets actually interpolate-or-not; OFF is the safe default. */
+    val enabled: Boolean get() = this != OFF
+
     companion object {
-        val default = FLOW_FAST
+        val default = OFF
         fun fromValue(v: String?): FrameGenMethod? =
             values().firstOrNull { it.name == v && it.supported }
     }
@@ -456,6 +461,7 @@ class DebandRenderer(
             interpolator = when (frameGenMethod) {
                 // Both flow presets use the same shader; the config is what differs, and these
                 // numbers are the device-measured ones from the bench harness.
+                FrameGenMethod.OFF -> null
                 FrameGenMethod.FLOW_FAST ->
                     FrameInterpolator(videoWidth, videoHeight, FrameInterpolator.Config.FAST)
                 FrameGenMethod.FLOW_BALANCED ->

@@ -80,8 +80,10 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 				preferences.debandQuality = value ?: return
 			preferences.frameGenMethodKey ->
 			{
+				// OFF is a valid selection (feature disabled), not a missing value, so it must be
+				// stored rather than cleared; only unsupported methods are refused.
 				val method = FrameGenMethod.values().firstOrNull { it.name == value } ?: return
-				preferences.frameGenMethod = if(method.supported) method else null
+				preferences.frameGenMethod = if(method.supported) method else FrameGenMethod.OFF
 			}
 		}
 	}
