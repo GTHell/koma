@@ -22,7 +22,7 @@
  * in onAudioReady, so the failure mode is a click, not a stall).
  */
 #define BUFFER_CHUNK_SIZE 1024
-#define BUFFER_CHUNKS_COUNT 4
+#define BUFFER_CHUNKS_COUNT 32
 
 using AudioBuffer = CircularBuffer<BUFFER_CHUNKS_COUNT, BUFFER_CHUNK_SIZE>;
 
@@ -76,13 +76,7 @@ extern "C" void android_chiaki_audio_output_settings(uint32_t channels, uint32_t
 		->setFormat(oboe::AudioFormat::I16)
 		->setChannelCount(channels)
 		->setSampleRate(rate)
-		->setCallback(&ao->stream_callback)
-		/*
-		 * Ask for small callbacks. LowLatency alone only picks the fast mixer path; without a
-		 * confined burst size the implementation is free to use a large one, which re-introduces
-		 * the latency this is meant to remove. ~21 ms per callback at 48 kHz.
-		 */
-		->setFramesPerDataCallback(1024);
+		->setCallback(&ao->stream_callback);
 
 	auto result = builder.openManagedStream(ao->stream);
 	if(result == oboe::Result::OK)
