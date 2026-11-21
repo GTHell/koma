@@ -9,8 +9,20 @@
 
 #include <oboe/Oboe.h>
 
+/*
+ * Latency-critical sizing. The buffer is a prebuffer: audio does not start until it fills, and
+ * its depth adds directly to how far behind the picture the sound runs.
+ *
+ * Upstream: 32 x 1024 samples = 32768 samples, i.e. ~682 ms at 48 kHz buffered ahead of the
+ * DAC's own burst latency. That is the dominant audio-side term and it is entirely avoidable
+ * for a live stream where late audio is worse than a rare underflow.
+ *
+ * The stream is 48000 Hz stereo, so 4096 samples = ~85 ms: enough to ride out jitter without
+ * the underrun the original headroom was guarding against (underflow is handled by zero-fill
+ * in onAudioReady, so the failure mode is a click, not a stall).
+ */
 #define BUFFER_CHUNK_SIZE 1024
-#define BUFFER_CHUNKS_COUNT 32
+#define BUFFER_CHUNKS_COUNT 4
 
 using AudioBuffer = CircularBuffer<BUFFER_CHUNKS_COUNT, BUFFER_CHUNK_SIZE>;
 
@@ -64,11 +76,29 @@ extern "C" void android_chiaki_audio_output_settings(uint32_t channels, uint32_t
 		->setFormat(oboe::AudioFormat::I16)
 		->setChannelCount(channels)
 		->setSampleRate(rate)
-		->setCallback(&ao->stream_callback);
+		->setCallback(&ao->stream_callback)
+		/*
+		 * Ask for small callbacks. LowLatency alone only picks the fast mixer path; without a
+		 * confined burst size the implementation is free to use a large one, which re-introduces
+		 * the latency this is meant to remove. ~21 ms per callback at 48 kHz.
+		 */
+		->setFramesPerDataCallback(1024);
 
 	auto result = builder.openManagedStream(ao->stream);
 	if(result == oboe::Result::OK)
+	{
 		CHIAKI_LOGI(ao->log, "Audio Output opened Oboe stream");
+		/*
+		 * Actual latency, in milliseconds, as the device chose to implement it. This is the
+		 * number to quote: the builder request above is only a hint.
+		 */
+		CHIAKI_LOGI(ao->log, "Audio Output burst=%d framesPerBurst, capacity=%d frames, "
+			"rate=%d Hz, buffer=%.1f ms",
+			ao->stream->getFramesPerBurst(),
+			ao->stream->getBufferSizeInFrames(),
+			ao->stream->getSampleRate(),
+			1000.0 * ao->stream->getBufferSizeInFrames() / ao->stream->getSampleRate());
+	}
 	else
 		CHIAKI_LOGE(ao->log, "Audio Output failed to open Oboe stream: %s", oboe::convertToText(result));
 
