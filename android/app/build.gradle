@@ -26,6 +26,11 @@ android {
 
     defaultConfig {
         applicationId "com.metallic.chiaki"
+        // arm64-v8a only: the target (Retroid Pocket Flip 2, Snapdragon 865) is arm64, RIFE's
+        // libncnn.a is arm64-only, and three fewer native builds per iteration.
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
         minSdk 24
         targetSdk 35
         versionCode 12

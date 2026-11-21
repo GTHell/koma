@@ -17,6 +17,7 @@ import com.metallic.chiaki.common.exportAndShareAllSettings
 import com.metallic.chiaki.common.ext.viewModelFactory
 import com.metallic.chiaki.common.getDatabase
 import com.metallic.chiaki.common.importSettingsFromUri
+import com.metallic.chiaki.stream.FrameGenMethod
 
 class DataStore(val preferences: Preferences): PreferenceDataStore()
 {
@@ -48,6 +49,10 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 		preferences.fpsKey -> preferences.fps.value
 		preferences.bitrateKey -> preferences.bitrate?.toString() ?: ""
 		preferences.codecKey -> preferences.codec.value
+		preferences.debandQualityKey -> preferences.debandQuality
+		// Without these cases the ListPreference reads defValue, and putString() below drops the
+		// write silently, so a selection never reaches Preferences at all.
+		preferences.frameGenMethodKey -> preferences.frameGenMethod?.name ?: ""
 		else -> defValue
 	}
 
@@ -70,6 +75,13 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 			{
 				val codec = Preferences.Codec.values().firstOrNull { it.value == value } ?: return
 				preferences.codec = codec
+			}
+			preferences.debandQualityKey ->
+				preferences.debandQuality = value ?: return
+			preferences.frameGenMethodKey ->
+			{
+				val method = FrameGenMethod.values().firstOrNull { it.name == value } ?: return
+				preferences.frameGenMethod = if(method.supported) method else null
 			}
 		}
 	}

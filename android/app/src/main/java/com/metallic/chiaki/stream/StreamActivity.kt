@@ -207,7 +207,10 @@ class StreamActivity : AppCompatActivity()
 				viewModel.session.attachToSurface(surface)
 			}
 			renderer.sharpness = prefs.sharpnessIntensity
-			renderer.frameGenEnabled = prefs.frameGenEnabled
+			// Method must be set BEFORE the GL surface is created: onSurfaceCreated chooses the
+		// interpolator from it.
+		prefs.frameGenMethod?.let { renderer.frameGenMethod = it }
+		renderer.frameGenEnabled = prefs.frameGenEnabled
 			debandRenderer = renderer
 
 			binding.debandSurfaceView.setEGLContextClientVersion(3)

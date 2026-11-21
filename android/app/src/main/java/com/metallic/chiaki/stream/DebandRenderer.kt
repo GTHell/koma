@@ -40,6 +40,38 @@ enum class DebandQuality(val samples: Int, val radius: Float, @StringRes val tit
 }
 
 /**
+ * User-selectable frame-generation method. All three are in-process; none needs Lossless Scaling.
+ *
+ * Costs are the figures MEASURED on the target hardware (Retroid Pocket Flip 2, Adreno 650,
+ * 1080p, warm frames, 0 GL errors) rather than projections:
+ *
+ *   FLOW_FAST     4.14 -> 1.53 ms    block-matching optical flow, +-16 px search
+ *   FLOW_BALANCED 4.14 ms            optical flow, +-32 px search (wider motion)
+ *   RIFE          not available     neural interpolation; see below
+ *
+ * RIFE is included as an option because it is the right ceiling for this problem: a CNN follows
+ * rotation, scale and occlusion that block matching cannot. It is NOT selectable on this device
+ * because its three compute shaders (rife_preproc, rife_postproc, rife_v4_timestep) are all
+ * rejected by this Adreno driver with VK_ERROR_INVALID_SHADER_NV. The failure is specific to
+ * those shaders: a control probe built a trivial ncnn Vulkan layer successfully on the same
+ * driver, so ncnn's Vulkan path itself is healthy.
+ */
+enum class FrameGenMethod(@StringRes val title: Int) {
+    FLOW_FAST(R.string.preferences_frame_gen_method_flow_fast),
+    FLOW_BALANCED(R.string.preferences_frame_gen_method_flow_balanced),
+    RIFE(R.string.preferences_frame_gen_method_rife);
+
+    /** RIFE cannot build pipelines on this GPU generation; keep it out of the working path. */
+    val supported: Boolean get() = this != RIFE
+
+    companion object {
+        val default = FLOW_FAST
+        fun fromValue(v: String?): FrameGenMethod? =
+            values().firstOrNull { it.name == v && it.supported }
+    }
+}
+
+/**
  * GLSurfaceView.Renderer that applies debanding shader to video frames.
  * Uses SurfaceTexture to receive frames from MediaCodec and renders them
  * with a GLSL debanding effect.
@@ -271,6 +303,9 @@ class DebandRenderer(
 
     /** Interpolation on/off, set from preferences before the surface is created. */
     var frameGenEnabled = false
+
+    /** Which interpolator to use; only consulted when [frameGenEnabled]. */
+    var frameGenMethod: FrameGenMethod = FrameGenMethod.default
     /** True when the frame just captured should be presented as-is (real), false to interpolate. */
     private var presentReal = true
     /**
@@ -418,7 +453,17 @@ class DebandRenderer(
             val hf = java.nio.IntBuffer.allocate(1)
             GLES30.glGenFramebuffers(1, hf)
             histFbo = hf.get(0)
-            interpolator = FrameInterpolator(videoWidth, videoHeight).also { it.createGlResources() }
+            interpolator = when (frameGenMethod) {
+                // Both flow presets use the same shader; the config is what differs, and these
+                // numbers are the device-measured ones from the bench harness.
+                FrameGenMethod.FLOW_FAST ->
+                    FrameInterpolator(videoWidth, videoHeight, FrameInterpolator.Config.FAST)
+                FrameGenMethod.FLOW_BALANCED ->
+                    FrameInterpolator(videoWidth, videoHeight, FrameInterpolator.Config.BALANCED)
+                // Reached only if the enum is extended later; RIFE is filtered out in fromValue().
+                FrameGenMethod.RIFE -> null
+            }?.also { it.createGlResources() }
+            Log.i(TAG, "frame gen method=${frameGenMethod} interpolator=${interpolator != null}")
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         }
 

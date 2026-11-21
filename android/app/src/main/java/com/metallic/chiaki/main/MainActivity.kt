@@ -15,6 +15,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.metallic.chiaki.R
+import com.metallic.chiaki.stream.RifeInterpolator
 import com.metallic.chiaki.common.*
 import com.metallic.chiaki.common.ext.putRevealExtra
 import com.metallic.chiaki.common.ext.viewModelFactory
@@ -41,6 +42,40 @@ class MainActivity : AppCompatActivity()
 
 		title = ""
 		setSupportActionBar(binding.toolbar)
+
+		// RIFE self-test: answers "can a CNN fit this GPU's frame budget" with a measurement
+		// instead of a guess. Runs off the main thread and logs only.
+		if (RifeInterpolator.nativeAvailable) {
+			Thread {
+				try {
+					System.loadLibrary("chiaki-jni")
+					val pr = RifeInterpolator.probeVulkan()
+					android.util.Log.i("RifeSelfTest",
+						"probe vulkan=${pr and 1} cpu=${(pr shr 1) and 1} (rc=$pr)")
+				} catch (t: Throwable) {
+					android.util.Log.e("RifeSelfTest", "probe failed: ${t.message}")
+				}
+				val rife = RifeInterpolator(this, java.io.File("rife-v4.6"))
+				val opened = rife.open()
+				android.util.Log.i("RifeSelfTest", "open=$opened gpuCount=${RifeInterpolator.nativeAvailable}")
+				if (opened) {
+					val w = 640; val h = 360
+					val a = ByteArray(w * h * 4) { (it * 7 and 0xFF).toByte() }
+					val b = ByteArray(w * h * 4) { (it * 11 and 0xFF).toByte() }
+					val out = ByteArray(w * h * 3)
+					// warm up, then time real interpolations
+					for (i in 0 until 3) rife.interpolate(a, b, w, h, 0.5f, out)
+					val runs = 10
+					val t0 = System.nanoTime()
+					var ok = 0
+					for (i in 0 until runs) if (rife.interpolate(a, b, w, h, 0.5f, out)) ok++
+					val ms = (System.nanoTime() - t0) / 1_000_000.0 / runs
+					android.util.Log.i("RifeSelfTest",
+						String.format("%dx%d ok=%d/%d %.2f ms/frame (%.1f fps ceiling)", w, h, ok, runs, ms, 1000.0 / ms))
+					rife.close()
+				}
+			}.start()
+		}
 
 		binding.floatingActionButton.setOnClickListener {
 			expandFloatingActionButton(!binding.floatingActionButton.isExpanded)

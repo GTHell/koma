@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.max
 import kotlin.math.min
+import com.metallic.chiaki.stream.FrameGenMethod
 
 class Preferences(context: Context)
 {
@@ -153,10 +154,20 @@ class Preferences(context: Context)
 	 * same 1080p frames, and measured together they oversubscribe Adreno 650's texture pipe
 	 * (deband 24 taps + interpolation 2 passes cannot both fit a 60 fps budget).
 	 */
-	val frameGenEnabledKey get() = resources.getString(R.string.preferences_frame_gen_key)
+	val frameGenMethodKey get() = resources.getString(R.string.preferences_frame_gen_method_key)
+
+	/** Frame-generation method; null when the feature is off. */
+	var frameGenMethod: FrameGenMethod?
+		get() = FrameGenMethod.fromValue(
+				sharedPreferences.getString(frameGenMethodKey, null))
+		set(value) {
+			sharedPreferences.edit().putString(frameGenMethodKey, value?.name).apply()
+		}
+
+	val frameGenEnabledKey get() = resources.getString(R.string.preferences_frame_gen_method_key)
 	var frameGenEnabled: Boolean
-		get() = sharedPreferences.getBoolean(frameGenEnabledKey, false)
-		set(value) { sharedPreferences.edit().putBoolean(frameGenEnabledKey, value).apply() }
+		get() = frameGenMethod != null
+		set(value) { if (!value) frameGenMethod = null }
 
 	private val videoProfileDefaultBitrate get() = ConnectVideoProfile.preset(resolution.preset, fps.preset, codec.codec)
 	val videoProfile get() = videoProfileDefaultBitrate.let {
