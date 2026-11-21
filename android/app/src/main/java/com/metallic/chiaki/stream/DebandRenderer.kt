@@ -275,9 +275,10 @@ class DebandRenderer(
     private var presentReal = true
     /**
      * Content-aware duplicate detection. A 1x1 sparse-grid hash of each incoming frame costs a
-     * measured 0.204 ms readback, and lets us skip the 3.81 ms interpolation entirely when the
-     * frame did not change (paused game, menu, static cutscene) — interpolating between two
-     * identical frames is pure cost and can only add artefacts.
+     * measured 0.076 ms of shader time on the target Adreno 650 (plus ~0.2 ms for the readback
+     * sync), so it stays well under the 1.53-4.14 ms interpolation it can skip when the frame did
+     * not change (paused game, menu, static cutscene) — interpolating between two identical
+     * frames is pure cost and can only add artefacts.
      */
     private var hashProgram = 0
     private var hashFbo = 0

@@ -9,10 +9,25 @@
 #include <android/native_window_jni.h>
 
 #include <string.h>
+#include <time.h>
 
 #define INPUT_BUFFER_TIMEOUT_MS 10
 
 static void *android_chiaki_video_decoder_output_thread_func(void *user);
+
+/*
+ * MediaCodec timestamps are microseconds. The upstream code queues buffers with
+ * `decoder->timestamp_cur++`, i.e. 0, 1, 2, ... microseconds, under a comment claiming
+ * "for maximum realtime". Any nonzero vsync/pacing delay the queue applies is therefore
+ * multiplied by a time base 10^6 too small, and presentation cannot be aligned to a clock
+ * at all. Use CLOCK_MONOTONIC, which is what the rest of the pipeline measures against.
+ */
+static int64_t now_us(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
 
 ChiakiErrorCode android_chiaki_video_decoder_init(AndroidChiakiVideoDecoder *decoder, ChiakiLog *log, int32_t target_width, int32_t target_height, ChiakiCodec codec)
 {
@@ -34,7 +49,7 @@ static void kill_decoder(AndroidChiakiVideoDecoder *decoder)
 	if(codec_buf_index >= 0)
 	{
 		CHIAKI_LOGI(decoder->log, "Video Decoder sending EOS buffer");
-		AMediaCodec_queueInputBuffer(decoder->codec, (size_t)codec_buf_index, 0, 0, decoder->timestamp_cur++, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
+		AMediaCodec_queueInputBuffer(decoder->codec, (size_t)codec_buf_index, 0, 0, (uint64_t)now_us(), AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
 		AMediaCodec_stop(decoder->codec);
 		chiaki_mutex_unlock(&decoder->codec_mutex);
 		chiaki_thread_join(&decoder->output_thread, NULL);
@@ -101,6 +116,14 @@ void android_chiaki_video_decoder_set_surface(AndroidChiakiVideoDecoder *decoder
 	AMediaFormat_setString(format, AMEDIAFORMAT_KEY_MIME, mime);
 	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_WIDTH, decoder->target_width);
 	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_HEIGHT, decoder->target_height);
+#if __ANDROID_API__ >= 30
+	/*
+	 * Ask the codec for its low-latency mode. Upstream never sets this, so the decoder runs
+	 * its default buffered pipeline; PxPlay-class clients pull this knob and it is the
+	 * decoder-side half of the latency gap. Harmless when the codec ignores it.
+	 */
+	AMediaFormat_setInt32(format, AMEDIAFORMAT_KEY_LOW_LATENCY, 1);
+#endif
 
 	media_status_t r = AMediaCodec_configure(decoder->codec, format, decoder->window, NULL, 0);
 	if(r != AMEDIA_OK)
@@ -170,7 +193,7 @@ bool android_chiaki_video_decoder_video_sample(uint8_t *buf, size_t buf_size, in
 			codec_sample_size = codec_buf_size;
 		}
 		memcpy(codec_buf, buf, codec_sample_size);
-		media_status_t r = AMediaCodec_queueInputBuffer(decoder->codec, (size_t)codec_buf_index, 0, codec_sample_size, decoder->timestamp_cur++, 0); // timestamp just raised by 1 for maximum realtime
+		media_status_t r = AMediaCodec_queueInputBuffer(decoder->codec, (size_t)codec_buf_index, 0, codec_sample_size, (uint64_t)now_us(), 0);
 		if(r != AMEDIA_OK)
 		{
 			CHIAKI_LOGE(decoder->log, "AMediaCodec_queueInputBuffer() failed: %d", (int)r);
