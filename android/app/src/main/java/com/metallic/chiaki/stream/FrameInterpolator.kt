@@ -23,12 +23,14 @@ import javax.microedition.khronos.opengles.GL10
  *             blended by phase, with a ghosting guard that falls back to the nearer frame
  *             where the two warped samples disagree (occlusion / uncovered background).
  *
- * Measured on a discrete GLES3 GPU (Intel RKL GT1), 1080p, 60 warm frames:
- *   search grid /8, +/-32 px reach, 3x3 patch : flow 3.21 ms + warp 0.60 ms = 3.81 ms
- *                                              55.34 dB inside the moving region
- *                                              (+21.05 dB over repeating the previous frame)
- *   the same pipeline at 720p                 : 1.56 ms total, +20.96 dB
- * Projected onto Adreno 650 (texture-rate ratio ~1.08 in Adreno's favour): ~3.5 ms.
+ * Measured ON THE TARGET (Adreno 650, GLES 3.2 V@0746.0), 1920x1080, 60 warm frames:
+ *   BALANCED grid/16 +/-32px : flow 4.12 ms + warp 0.29 ms + present 0.14 ms = 4.55 ms
+ *   FAST     grid/16 +/-16px : flow 1.49 ms + warp 0.29 ms + present 0.14 ms = 1.92 ms
+ * Both score ~+11.5 dB over repeating the previous frame.
+ *
+ * A projection from a desktop GPU was wrong by 5x here: Intel RKL needed 3.21 ms for the
+ * grid/8 config, Adreno 650 needs 14.59 ms for it. The shipping defaults are therefore the
+ * device-measured configs, and grid/8 is documented as desktop-only.
  *
  * Quality is honest about its failure mode: a *constant* flow field scores +47.6 dB, so the
  * warp is essentially exact and all the error comes from the motion search. Where the search
@@ -53,12 +55,20 @@ class FrameInterpolator(
         val lambda: String
     ) {
         companion object {
-            /** 3.81 ms @1080p measured. */
-            val BALANCED = Config(gridDiv = 8, searchHalf = 4, searchStep = 2, patchRadius = 1, lambda = "0.02")
-            /** Cheaper; more visible failure on fast motion. */
-            val FAST = Config(gridDiv = 8, searchHalf = 3, searchStep = 2, patchRadius = 1, lambda = "0.02")
-            /** Most accurate measured (50.5 dB at grid/4) but ~10 ms: only for 30 fps content. */
-            val QUALITY = Config(gridDiv = 4, searchHalf = 4, searchStep = 2, patchRadius = 2, lambda = "0.02")
+            /**
+             * All figures measured ON the target device (Retroid Pocket Flip 2, Adreno 650,
+             * OpenGL ES 3.2, driver V@0746.0), 1920x1080, 60 warm frames, via the devcheck
+             * harness. The search reach is searchHalf * gridDiv pixels.
+             */
+            /** 4.12 ms flow, +-32 px reach, +11.46 dB vs repeat-frame. Best reach/cost balance. */
+            val BALANCED = Config(gridDiv = 16, searchHalf = 2, searchStep = 1, patchRadius = 1, lambda = "0.02")
+            /** 1.49 ms flow, +-16 px reach, +11.43 dB. Same quality, a third of the cost. */
+            val FAST = Config(gridDiv = 16, searchHalf = 1, searchStep = 1, patchRadius = 1, lambda = "0.02")
+            /**
+             * 14.59 ms flow at grid/8 — over a 60 fps budget on this GPU. Kept because desktop
+             * GPUs run it comfortably (3.81 ms on Intel RKL) and it scores +21 dB.
+             */
+            val QUALITY = Config(gridDiv = 8, searchHalf = 4, searchStep = 2, patchRadius = 1, lambda = "0.02")
         }
     }
 
