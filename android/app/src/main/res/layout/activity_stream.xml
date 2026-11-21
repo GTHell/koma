@@ -18,6 +18,13 @@
             android:id="@+id/surfaceView"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"/>
+        <!-- Second, mutually-exclusive surface path: MediaCodec renders into a SurfaceTexture
+             owned by DebandRenderer, which composites to the screen through a GLES3 shader. -->
+        <android.opengl.GLSurfaceView
+            android:id="@+id/debandSurfaceView"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:visibility="gone"/>
     </com.metallic.chiaki.stream.AspectRatioFrameLayout>
 
     <ProgressBar

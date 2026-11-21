@@ -113,6 +113,26 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 		})
 	}
 
+	/**
+	 * Attach a Surface owned by someone else (e.g. a SurfaceTexture backing DebandRenderer).
+	 * Unlike [attachToSurfaceView] there is no holder callback to wait on: the surface already
+	 * exists, so it is stored and handed to the live session, if any, immediately.
+	 */
+	fun attachToSurface(surface: Surface)
+	{
+		this.surfaceTexture = null
+		this.surface = surface
+		session?.setSurface(surface)
+	}
+
+	/** Detach whatever surface is currently attached and hand a null surface to the session. */
+	fun detachSurface()
+	{
+		this.surfaceTexture = null
+		this.surface = null
+		session?.setSurface(null)
+	}
+
 	fun attachToTextureView(textureView: TextureView)
 	{
 		textureView.surfaceTextureListener = object: TextureView.SurfaceTextureListener {

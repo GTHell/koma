@@ -76,6 +76,27 @@
             app:title="@string/preferences_codec_title"
             app:summary="%s"
             app:icon="@drawable/ic_codec"/>
+
+        <SwitchPreference
+            app:key="@string/preferences_debanding_key"
+            app:title="@string/preferences_debanding_title"
+            app:summary="@string/preferences_debanding_summary"
+            app:defaultValue="false"/>
+
+        <SeekBarPreference
+            app:key="@string/preferences_sharpness_key"
+            app:title="@string/preferences_sharpness_title"
+            app:summary="@string/preferences_sharpness_summary"
+            android:max="100"
+            app:defaultValue="0"/>
+
+        <ListPreference
+            app:key="@string/preferences_deband_quality_key"
+            app:title="@string/preferences_deband_quality_title"
+            app:summary="@string/preferences_deband_quality_summary"
+            app:entries="@array/deband_quality_entries"
+            app:entryValues="@array/deband_quality_values"
+            app:defaultValue="FAST"/>
     </PreferenceCategory>
 
     <PreferenceCategory

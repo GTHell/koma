@@ -121,4 +121,17 @@
     <string name="preferences_fps_key">stream_fps</string>
     <string name="preferences_bitrate_key">stream_bitrate</string>
     <string name="preferences_codec_key">stream_codec</string>
+    <string name="preferences_debanding_key">stream_debanding</string>
+    <string name="preferences_debanding_title">Deband + Sharpen</string>
+    <string name="preferences_debanding_summary">GLES3 shader: removes colour banding and applies RCAS sharpening (reconnect required)</string>
+    <string name="preferences_sharpness_key">stream_sharpness</string>
+    <string name="preferences_sharpness_title">Sharpening strength</string>
+    <string name="preferences_sharpness_summary">RCAS strength applied by the shader, 0 = off</string>
+    <string name="preferences_deband_quality_key">stream_deband_quality</string>
+    <string name="preferences_deband_quality_title">Deband quality</string>
+    <string name="preferences_deband_quality_summary">Sample count. FAST (~2.4 ms at 1080p on Adreno 650) is the safe default; HIGH is ~7 ms</string>
+    <string name="preferences_deband_quality_high">High — 24 samples</string>
+    <string name="preferences_deband_quality_balanced">Balanced — 12 samples</string>
+    <string name="preferences_deband_quality_fast">Fast — 8 samples</string>
+    <string name="preferences_deband_quality_minimal">Minimal — 4 samples</string>
 </resources>

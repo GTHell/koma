@@ -129,6 +129,23 @@ class Preferences(context: Context)
 		}  ?: codecDefault
 		set(value) { sharedPreferences.edit().putString(codecKey, value.value).apply() }
 
+	// --- Video post-processing (debangless deband + RCAS) ---
+	val debandingEnabledKey get() = resources.getString(R.string.preferences_debanding_key)
+	var debandingEnabled
+		get() = sharedPreferences.getBoolean(debandingEnabledKey, false)
+		set(value) { sharedPreferences.edit().putBoolean(debandingEnabledKey, value).apply() }
+
+	/** RCAS sharpness, 0.0 (off) .. 1.0 (max). Stored as an int percent. */
+	val sharpnessIntensityKey get() = resources.getString(R.string.preferences_sharpness_key)
+	var sharpnessIntensity: Float
+		get() = sharedPreferences.getInt(sharpnessIntensityKey, 0).toFloat() / 100f
+		set(value) { sharedPreferences.edit().putInt(sharpnessIntensityKey, (value.coerceIn(0f, 1f) * 100f).toInt()).apply() }
+
+	val debandQualityKey get() = resources.getString(R.string.preferences_deband_quality_key)
+	var debandQuality: String
+		get() = sharedPreferences.getString(debandQualityKey, null) ?: "FAST"
+		set(value) { sharedPreferences.edit().putString(debandQualityKey, value).apply() }
+
 	private val videoProfileDefaultBitrate get() = ConnectVideoProfile.preset(resolution.preset, fps.preset, codec.codec)
 	val videoProfile get() = videoProfileDefaultBitrate.let {
 		val bitrate = bitrate

@@ -116,7 +116,7 @@ class StreamActivity : AppCompatActivity()
 		}
 
 		//viewModel.session.attachToTextureView(textureView)
-		viewModel.session.attachToSurfaceView(binding.surfaceView)
+		setupVideoOutput()
 		viewModel.session.state.observe(this, Observer { this.stateChanged(it) })
 		adjustStreamViewAspect()
 
@@ -170,6 +170,56 @@ class StreamActivity : AppCompatActivity()
 	{
 		super.onDestroy()
 		controlsJob?.cancel()
+		debandRenderer?.release()
+		debandRenderer = null
+	}
+
+	private var debandRenderer: DebandRenderer? = null
+
+	/**
+	 * Pick the video output path.
+	 *
+	 * Default: MediaCodec renders straight into SurfaceView's ANativeWindow (zero copies).
+	 * Deband: MediaCodec renders into a SurfaceTexture owned by [DebandRenderer], which
+	 * composites through a GLES3 shader. The two paths are mutually exclusive, and the surface
+	 * handed to the decoder must be torn down before switching or the decoder keeps the old one.
+	 */
+	private fun setupVideoOutput()
+	{
+		val prefs = Preferences(this)
+		viewModel.session.detachSurface()
+
+		if(prefs.debandingEnabled)
+		{
+			val profile = viewModel.connectInfo.videoProfile
+			binding.surfaceView.isVisible = false
+			binding.debandSurfaceView.isVisible = true
+
+			val renderer = DebandRenderer(
+				profile.width,
+				profile.height,
+				DebandQuality.fromValue(prefs.debandQuality)
+			) { surface ->
+				viewModel.session.attachToSurface(surface)
+			}
+			renderer.sharpness = prefs.sharpnessIntensity
+			debandRenderer = renderer
+
+			binding.debandSurfaceView.setEGLContextClientVersion(3)
+			// 8/8/8/8 with no depth/stencil: the shader writes a full-screen quad and needs no depth.
+			binding.debandSurfaceView.setEGLConfigChooser(8, 8, 8, 8, 0, 0)
+			binding.debandSurfaceView.holder.setFormat(android.graphics.PixelFormat.RGBA_8888)
+			binding.debandSurfaceView.setRenderer(renderer)
+			// CONTINUOUSLY, not WHEN_DIRTY: the shader is time-driven (stochastic deband grain)
+			// and MediaCodec does not call requestRender(), so WHEN_DIRTY would freeze on frame 1.
+			binding.debandSurfaceView.renderMode = android.opengl.GLSurfaceView.RENDERMODE_CONTINUOUSLY
+		}
+		else
+		{
+			binding.surfaceView.isVisible = true
+			binding.debandSurfaceView.isVisible = false
+			viewModel.session.attachToSurfaceView(binding.surfaceView)
+		}
 	}
 
 	private fun reconnect()
