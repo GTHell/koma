@@ -129,7 +129,12 @@ void main() {
 
     // ── Softmax importance weights, biased by temporal proximity ──────────────
     // tau: the temporally NEARER source frame is trusted more.
-    float tau0 = (1.0 - alpha);
+    // EXTRAPOLATION FIX: with alpha = 1.5 the old tau0 = -0.5 was NEGATIVE, which can
+    // push Wsum to ~0 and drop pixels into the raw-mix fallback - and every mix() below
+    // used the un-clamped alpha, so that fallback computed 1.5*curr - 0.5*prev: a
+    // high-contrast overshoot artifact, not a blend. Clamp tau0 to a small floor so
+    // candidate A always participates at least weakly.
+    float tau0 = max(1.0 - alpha, 0.05);
     float tau1 = alpha;
     // shift by max(Z) for numerical stability (translation-invariance, as in the
     // softmax-splatting importance metric).
@@ -138,14 +143,15 @@ void main() {
     float W1 = tau1 * exp(beta * (Z1 - zmax));
     float Wsum = W0 + W1;
 
+    const float aMix = clamp(alpha, 0.0, 1.0);   // blends stay in [prev, curr]
     vec3 warped = (Wsum > 1e-8) ? (W0 * C0 + W1 * C1) / Wsum
-                                : mix(C0, C1, alpha);
+                                : mix(C0, C1, aMix);
 
     // ── Disocclusion fallback ────────────────────────────────────────────────
     // When neither candidate is trustworthy (newly revealed content that no flow
     // explains), degrade to a straight cross-fade of the untouched frames rather
     // than smear along a wrong vector. This is the ghosting fix.
-    vec3 crossfade = mix(texture(uPrev, uv).rgb, texture(uCurr, uv).rgb, alpha);
+    vec3 crossfade = mix(texture(uPrev, uv).rgb, texture(uCurr, uv).rgb, aMix);
     // Photometric gate: if even the better of the two warps disagrees badly with
     // the source pair (the flow is wrong here), distrust it and cross-fade. This is
     // what stops the "melting" — model 3 writes confidence=1 so it had no gate at
