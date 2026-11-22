@@ -311,6 +311,9 @@ struct Presenter {
     uint64_t fgSeq = 0;                   // pairs handed to the worker (fgMtx)
     int fgThreadPairs = 0;                // worker-side: pairs consumed (thread-local state base)
     float fgGm[6] = {};                   // worker-thread-private solved affine
+    float fgGmPrev[6] = {};               // affine solved for the previous pair
+    float fgGmPrev2[6] = {};              // affine two pairs ago (velocity source)
+    int   fgGmHave = 0;                   // 0 none, 1 one pair, 2+ velocity available
 
     VkQueryPool queryPool = VK_NULL_HANDLE;
     bool haveTimestamps = false;
@@ -2076,6 +2079,9 @@ void fgSolveGm(Presenter* p, float covMin)
     if(cov < (double)covMin) {
         // Scene cut or no usable data: reset to identity rather than fitting garbage.
         for(int i = 0; i < 6; i++) p->fgGm[i] = 0.0f;
+        memset(p->fgGmPrev, 0, sizeof(p->fgGmPrev));
+        memset(p->fgGmPrev2, 0, sizeof(p->fgGmPrev2));
+        p->fgGmHave = 0;
         return;
     }
     // LM damping + Gaussian elimination on (H + lambda I) x = b.
@@ -2302,9 +2308,17 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range, d
 
     if(gmOn) {
         const uint64_t g0Ns = pvNowNs();
+        if(p->fgGmHave >= 2) {
+            // Velocity-seeded warm-start (translation only): gm = prev + 0.5*(prev - prev2).
+            for(int i = 4; i < 6; i++)
+                p->fgGm[i] = p->fgGmPrev[i] + 0.5f * (p->fgGmPrev[i] - p->fgGmPrev2[i]);
+        }
         fgSolveGm(p, 200.0f);
         p->fgGmNs.fetch_add(pvNowNs() - g0Ns, std::memory_order_relaxed);
         p->fgGmN.fetch_add(1, std::memory_order_relaxed);
+        memcpy(p->fgGmPrev2, p->fgGmPrev, sizeof(p->fgGmPrev2));
+        memcpy(p->fgGmPrev, p->fgGm, sizeof(p->fgGmPrev));
+        if(p->fgGmHave < 2) p->fgGmHave++;
         {
             const double mag = sqrt((double)p->fgGm[0] * p->fgGm[0]
                                   + (double)p->fgGm[1] * p->fgGm[1]);
