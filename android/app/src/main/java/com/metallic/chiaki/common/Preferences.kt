@@ -154,6 +154,17 @@ class Preferences(context: Context)
 	 * same 1080p frames, and measured together they oversubscribe Adreno 650's texture pipe
 	 * (deband 24 taps + interpolation 2 passes cannot both fit a 60 fps budget).
 	 */
+	/**
+	 * Milestone 1 zero-copy Vulkan present path.
+	 *
+	 * Defaults to false: the plain SurfaceView path is proven to stream, while the Vulkan presenter
+	 * is still unproven end-to-end. Opt in to test it, opt out to be safe.
+	 */
+	val vulkanPresentKey get() = resources.getString(R.string.preferences_vulkan_present_key)
+	var vulkanPresent: Boolean
+		get() = sharedPreferences.getBoolean(vulkanPresentKey, false)
+		set(value) { sharedPreferences.edit().putBoolean(vulkanPresentKey, value).apply() }
+
 	val frameGenMethodKey get() = resources.getString(R.string.preferences_frame_gen_method_key)
 
 	/** Frame-generation method; null when the feature is off. */

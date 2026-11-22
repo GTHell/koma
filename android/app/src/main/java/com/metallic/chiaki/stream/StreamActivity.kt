@@ -35,6 +35,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlin.math.min
+import android.util.Log
 
 private sealed class DialogContents
 private object StreamQuitDialog: DialogContents()
@@ -175,6 +176,8 @@ class StreamActivity : AppCompatActivity()
 	}
 
 	private var debandRenderer: DebandRenderer? = null
+	/** Milestone 1 zero-copy Vulkan presenter; null when the GL/plain path is in use. */
+	private var vkPresenter: VkPresenter? = null
 
 	/**
 	 * Pick the video output path.
@@ -189,11 +192,47 @@ class StreamActivity : AppCompatActivity()
 		val prefs = Preferences(this)
 		viewModel.session.detachSurface()
 
-		// Frame generation and Deband+Sharpen both run a fragment shader over the same frames and
-		// cannot both fit a 60 fps budget on Adreno 650, so the GL path serves either/or.
-		val useGl = prefs.debandingEnabled || prefs.frameGenEnabled
+		// ------------------------------------------------------------------------------------
+		// Path selection, cheapest-first.
+		//
+		// 1. Vulkan presenter (Milestone 1): zero-copy AHardwareBuffer -> VkImage, no CPU pixel
+		//    access, decode and present on separate threads. Preferred whenever the device can
+		//    do it, because it removes the GLES interpose entirely.
+		// 2. GLES path: only for deband/frame-gen, or as the fallback below API 26 where
+		//    AHardwareBuffer is unavailable.
+		// 3. Plain SurfaceView: upstream behaviour, decoder renders straight to the window.
+		// ------------------------------------------------------------------------------------
+		val wantGl = prefs.debandingEnabled || prefs.frameGenEnabled
+		val useVulkan = prefs.vulkanPresent && !wantGl && VkPresenter.supported
 
-		if(useGl)
+		if(useVulkan)
+		{
+			val profile = viewModel.connectInfo.videoProfile
+			binding.surfaceView.isVisible = true
+			binding.debandSurfaceView.isVisible = false
+
+			val presenter = VkPresenter(profile.width, profile.height)
+			vkPresenter = presenter
+
+			binding.surfaceView.holder.addCallback(object : android.view.SurfaceHolder.Callback {
+				override fun surfaceCreated(holder: android.view.SurfaceHolder) {
+					// open() returns the ImageReader's producer surface: that is what the decoder
+					// must render into, so decoded frames arrive as HardwareBuffers we import.
+					val producer = presenter.open(holder)
+					if(producer != null) {
+						viewModel.session.attachToSurface(producer)
+						Log.i("StreamActivity", "Vulkan present path active (zero-copy)")
+					} else {
+						Log.e("StreamActivity", "VkPresenter.open failed; falling back")
+					}
+				}
+				override fun surfaceChanged(h: android.view.SurfaceHolder, f: Int, w: Int, hh: Int) {}
+				override fun surfaceDestroyed(h: android.view.SurfaceHolder) { presenter.close() }
+			})
+			return
+		}
+
+		if(wantGl)
 		{
 			val profile = viewModel.connectInfo.videoProfile
 			binding.surfaceView.isVisible = false

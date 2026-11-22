@@ -37,7 +37,13 @@ android {
         versionName chiakiVersion
         externalNativeBuild {
             cmake {
-                arguments "-DCHIAKI_ENABLE_TESTS=OFF",
+                // The Vulkan presenter needs symbols that only exist in newer libvulkan stubs:
+                //   api-26 provides NONE of them, api-28/30 provide the YCbCr + AHB entry points,
+                //   and api-33 adds vkCmdBeginRendering/vkCmdEndRendering (dynamic rendering).
+                // Build against 33, which is exactly the target device's level. minSdk stays 24 and
+                // the Java side gates this path on Build.VERSION so older devices keep working.
+                arguments "-DANDROID_PLATFORM=android-33",
+                        "-DCHIAKI_ENABLE_TESTS=OFF",
                         "-DCHIAKI_ENABLE_CLI=OFF",
                         "-DCHIAKI_ENABLE_GUI=OFF",
                         "-DCHIAKI_ENABLE_SETSU=OFF",

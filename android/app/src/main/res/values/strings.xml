@@ -137,6 +137,9 @@
     <string name="preferences_frame_gen_key">stream_frame_gen</string>
     <string name="preferences_frame_gen_title">Frame generation (2×)</string>
     <string name="preferences_frame_gen_summary">Interpolates 30 fps content to 60 fps in-process on the GPU, no Lossless Scaling needed. Replaces Deband+Sharpen while enabled.</string>
+    <string name="preferences_vulkan_present_key">stream_vulkan_present</string>
+    <string name="preferences_vulkan_present_title">Vulkan zero-copy present (experimental)</string>
+    <string name="preferences_vulkan_present_summary">Replaces the OpenGL ES video path with a pure Vulkan 1.1 pipeline: decoded frames are imported as hardware buffers and never touched by the CPU. Removes the GL interpose that adds input lag. Off by default because it is still unproven end-to-end.</string>
     <string name="preferences_frame_gen_method_key">stream_frame_gen_method</string>
     <string name="preferences_frame_gen_method_title">Frame generation method</string>
     <string name="preferences_frame_gen_method_summary">Classical optical-flow frame generation: FSR3-style motion estimation plus motion-compensated synthesis, run as Vulkan compute on this GPU. No neural network and no model weights. Off by default.</string>

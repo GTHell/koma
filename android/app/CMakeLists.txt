@@ -23,7 +23,8 @@ add_library(chiaki-jni SHARED
         src/main/cpp/audio-output.h
         src/main/cpp/audio-output.cpp
         src/main/cpp/circular-fifo.hpp
-        src/main/cpp/framegen-vulkan.cpp)
+        src/main/cpp/framegen-vulkan.cpp
+        src/main/cpp/present-vulkan.cpp)
 
 target_link_libraries(chiaki-jni chiaki-lib)
 
@@ -89,4 +90,31 @@ foreach(shader ${FRAMEGEN_SHADERS})
 endforeach()
 
 add_custom_target(framegen_shaders DEPENDS ${FRAMEGEN_HEADERS})
+
+# --- present path shaders (Milestone 1) ------------------------------------------------------
+# Two graphics stages: the fullscreen blit vertex shader and the current/blend fragment shader.
+set(PRESENT_VERT_SPV "${SHADER_GEN_DIR}/pv_blit_vert.spv")
+set(PRESENT_FRAG_SPV "${SHADER_GEN_DIR}/pv_blit_frag.spv")
+set(PRESENT_VERT_HDR "${SHADER_GEN_DIR}/pv_vert.h")
+set(PRESENT_FRAG_HDR "${SHADER_GEN_DIR}/pv_frag.h")
+
+add_custom_command(
+        OUTPUT "${PRESENT_VERT_HDR}" "${PRESENT_FRAG_HDR}"
+        COMMAND "${GLSLANG_VALIDATOR}" --target-env vulkan1.1 -S vert
+                -o "${PRESENT_VERT_SPV}" "${SHADER_SRC_DIR}/pv_blit.vert"
+        COMMAND "${GLSLANG_VALIDATOR}" --target-env vulkan1.1 -S frag
+                -o "${PRESENT_FRAG_SPV}" "${SHADER_SRC_DIR}/pv_blit.frag"
+        COMMAND "${CMAKE_COMMAND}"
+                "-DSPV=${PRESENT_VERT_SPV}" "-DHDR=${PRESENT_VERT_HDR}" "-DNAME=pv_blit_vert"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/spv_to_header.cmake"
+        COMMAND "${CMAKE_COMMAND}"
+                "-DSPV=${PRESENT_FRAG_SPV}" "-DHDR=${PRESENT_FRAG_HDR}" "-DNAME=pv_blit_frag"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/spv_to_header.cmake"
+        DEPENDS "${SHADER_SRC_DIR}/pv_blit.vert" "${SHADER_SRC_DIR}/pv_blit.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/spv_to_header.cmake"
+        COMMENT "Compiling present blit shaders -> SPIR-V (vulkan1.1)"
+        VERBATIM)
+
+add_custom_target(present_shaders DEPENDS "${PRESENT_VERT_HDR}" "${PRESENT_FRAG_HDR}")
+add_dependencies(chiaki-jni present_shaders)
 add_dependencies(chiaki-jni framegen_shaders)
