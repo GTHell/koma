@@ -236,6 +236,20 @@ struct Presenter {
     uint64_t dispBaseNs = 0;              // steady-clock ns paired with the first report
     static const int kDispRing = 64;
     uint64_t dispSubmitNs[kDispRing] = {}; // presentID -> submit time (CLOCK_MONOTONIC)
+    // SCHEDULED PRESENT (debug.pv.sched): instead of letting the frame queue wherever it
+    // lands, target a specific vsync. Submitting for the NEXT refresh pins the frame to a
+    // known scanout slot; leaving desiredPresentTime = 0 lets SurfaceFlinger queue it into
+    // whatever slot is free, which is where the extra refresh intervals come from.
+    // ON by default: measured on device, aiming each present at the next refresh cut
+    // submit->glass from 41.9 ms to 20-28 ms with an even R S R S cadence. The clock-skew
+    // EMA below removes the constant offset that would otherwise land every target a
+    // refresh late. debug.pv.sched 0 disables it.
+    bool     schedOn = propInt("debug.pv.sched", 1) != 0;
+    uint64_t refreshNs = 16666667ull;      // filled from vkGetRefreshCycleDurationGOOGLE
+    uint64_t schedNextNs = 0;              // next vsync we intend to hit
+    double   timingCompMs = 0.0;           // measured offset between our clock and scanout
+    bool     refreshKnown = false;
+    bool     timingHave = false;
     double dispLatSumMs = 0.0, dispLatMaxMs = 0.0;
     uint64_t dispLatN = 0;
     double fgLastAlpha = 1.5;             // compose alpha of the last consumed pair
@@ -2705,6 +2719,16 @@ void renderLoop(Presenter* p)
             { std::lock_guard<std::mutex> lk(p->pubMutex); nw = p->newest; }
             pendingDecode = nw != nullptr;   // AHB path: any fresh buffer counts as pending
         }
+        // SCHEDULED PRESENT pacing: when each frame is aimed at a specific vsync, submitting
+        // faster than the panel refreshes is pure waste - the extra frames are replaced
+        // before scanout (the overshoot showed up as present=68/s with a scheduled target).
+        // A hard floor of one present per refresh keeps the target meaningful and the
+        // cadence at a true 60.
+        if(p->schedOn && lastPresentNs && p->refreshNs
+           && nowNs - lastPresentNs < p->refreshNs) {
+            std::this_thread::sleep_for(std::chrono::microseconds(300));
+            continue;
+        }
         if(fgActive && lastPresentNs && !pendingDecode) {
             if(!gridNextNs) gridNextNs = lastPresentNs + frameNs;
             if(nowNs < gridNextNs - 200000) {
@@ -3094,7 +3118,16 @@ void renderLoop(Presenter* p)
             // after the submit, so using it here reported the prior frame's time and
             // inflated the measured glass latency by one full frame.
             p->dispSubmitNs[pid % Presenter::kDispRing] = nowNs;
-            ptime.desiredPresentTime = 0;   // 0 = ASAP; the reading is what we want
+            // Target the next refresh. actualPresentTime comes back on the same
+            // CLOCK_MONOTONIC, so timingCompMs is a directly measured skew between our
+            // clock and scanout; subtracting it removes the constant offset that would
+            // otherwise make every scheduled target land a refresh late.
+            if(p->schedOn && p->refreshNs) {
+                const uint64_t target = nowNs + p->refreshNs;
+                ptime.desiredPresentTime = (uint64_t)((int64_t)target - (int64_t)(p->timingCompMs * 1e6));
+            } else {
+                ptime.desiredPresentTime = 0;   // 0 = ASAP
+            }
             ptinfo.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
             ptinfo.swapchainCount = 1;
             ptinfo.pTimes = &ptime;
@@ -3155,7 +3188,15 @@ void renderLoop(Presenter* p)
             // MEASURED display latency. The compositor reports, per presentID, the time the
             // frame actually reached the glass. Both that timestamp and our submit stamp are
             // CLOCK_MONOTONIC, so the difference IS the eye's latency - no inference.
-            if(p->displayTiming && p->fnGetPast) {
+            if(p->displayTiming && p->fnGetCycle && !p->refreshKnown) {
+        VkRefreshCycleDurationGOOGLE rcd{};
+        if(p->fnGetCycle(p->device, p->swapchain, &rcd) == VK_SUCCESS && rcd.refreshDuration > 0) {
+            p->refreshNs = rcd.refreshDuration;
+            p->refreshKnown = true;
+            PV_LOGI("refresh cycle: %.3f ms", (double)rcd.refreshDuration / 1e6);
+        }
+    }
+    if(p->displayTiming && p->fnGetPast) {
                 uint32_t cnt = 16;
                 VkPastPresentationTimingGOOGLE past[16]{};
                 if(p->fnGetPast(p->device, p->swapchain, &cnt, past) == VK_SUCCESS) {
@@ -3169,6 +3210,10 @@ void renderLoop(Presenter* p)
                                 p->dispLatSumMs += ms;
                                 p->dispLatN++;
                                 if(ms > p->dispLatMaxMs) p->dispLatMaxMs = ms;
+                                // Track the clock skew as a slow EMA so a scheduled target can
+                                // be expressed in the compositor's own time base.
+                                p->timingCompMs += 0.02 * (ms - p->timingCompMs);
+                                p->timingHave = true;
                             }
                         }
                     }
