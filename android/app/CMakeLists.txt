@@ -134,6 +134,24 @@ add_custom_command(
         COMMENT "Compiling present planes blit shader -> SPIR-V (vulkan1.1)"
         VERBATIM)
 add_custom_target(present_planes_shaders DEPENDS "${PRESENT_FRAG_PLANES_HDR}")
+
+# Present-cadence HUD: reads a host-written 60-entry present-kind history, drawn as a strip.
+set(PRESENT_FRAG_HUD_SPV "${SHADER_GEN_DIR}/pv_hud_frag.spv")
+set(PRESENT_FRAG_HUD_HDR "${SHADER_GEN_DIR}/pv_hud.h")
+add_custom_command(
+        OUTPUT "${PRESENT_FRAG_HUD_HDR}"
+        COMMAND "${GLSLANG_VALIDATOR}" --target-env vulkan1.1 -S frag
+                -o "${PRESENT_FRAG_HUD_SPV}" "${SHADER_SRC_DIR}/pv_hud.frag"
+        COMMAND "${CMAKE_COMMAND}"
+                "-DSPV=${PRESENT_FRAG_HUD_SPV}" "-DHDR=${PRESENT_FRAG_HUD_HDR}"
+                "-DNAME=pv_hud_frag"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/spv_to_header.cmake"
+        DEPENDS "${SHADER_SRC_DIR}/pv_hud.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/spv_to_header.cmake"
+        COMMENT "Compiling present HUD shader -> SPIR-V (vulkan1.1)"
+        VERBATIM)
+add_custom_target(present_hud_shaders DEPENDS "${PRESENT_FRAG_HUD_HDR}")
 add_dependencies(chiaki-jni present_shaders)
 add_dependencies(chiaki-jni present_planes_shaders)
+add_dependencies(chiaki-jni present_hud_shaders)
 add_dependencies(chiaki-jni framegen_shaders)

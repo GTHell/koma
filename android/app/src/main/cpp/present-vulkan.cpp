@@ -37,9 +37,11 @@
 #include <android/native_window_jni.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -191,6 +193,91 @@ struct Presenter {
     VkDeviceSize yuvPitch[3][2] = {};     // [slot][plane] row pitches in bytes
     bool ringReady = false;
     int yuvNewest = -1, yuvPrev = -1;     // guarded by pubMutex
+    uint32_t vidW = 0, vidH = 0;          // stream resolution, set on the first decoded frame
+
+    // ---- Stage-2 classical frame generation (all resources lazily created) ----
+    // debug.pv.fg: 0 = off, 1 = forward extrapolation (alpha 1.5, present real immediately),
+    //              2 = early-midpoint interpolation (alpha 0.35, hold one frame).
+    // The compute chain runs on a WORKER THREAD: the present loop stays sub-ms, so presents
+    // track decodes 1:1 and the ring slots never sit exposed long enough to be reused mid-read.
+    int fgBroken = 0;                     // set when fgInit fails; stops retrying
+    bool fgReady = false;
+    std::atomic<uint64_t> fgOutReady{0};  // seq of the newest CPU-confirmed synthetic frame
+    uint64_t fgLastShown = 0;             // render-loop side: last presented synth seq
+    int fgPairsDone = 0;
+
+    // FG resources (see fgInit).
+    struct FgImage {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        uint32_t w = 0, h = 0;
+    };
+    FgImage fgColor[3];                    // triple-buffered RGBA8 copies of the real frames
+    FgImage fgOut;                         // wfg_synth output (RGBA8)
+    FgImage fgLumaP[4], fgLumaC[4];        // luma pyramids, levels 0..3
+    FgImage fgCStab[2];                    // global-motion-stabilised curr luma, levels 3 and 2
+    FgImage fgFlowLv[2];                   // solved flow at level-3/level-2 dims (full-res px)
+    FgImage fgFlowZero;                    // flat predictor for the coarsest level
+    FgImage fgFwd, fgBwd;                  // full-res flow pair for wfg_synth
+    VkRenderPass fgRenderPass = VK_NULL_HANDLE;
+    VkFramebuffer fgFB[3] = {};            // one per fgColor triple-buffer slot
+    VkDescriptorSetLayout fgSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout fgPipeLayout = VK_NULL_HANDLE;
+    VkDescriptorPool fgDescPool = VK_NULL_HANDLE;
+    VkDescriptorSet fgSets[15] = {};
+    // fgSets indices: 0 lumaP, 1 lumaC, 2-4 downsampleP L0->1..L2->3, 5-7 downsampleC,
+    // 8 reduce, 9 prewarp L3, 10 prewarp L2, 11 flow L3, 12 flow L2, 13 expand, 14 synth.
+    VkPipeline fgPipes[7] = {};            // luma, downsample, reduce, prewarp, flow, expand, synth
+    VkBuffer fgUbo = VK_NULL_HANDLE;
+    VkDeviceMemory fgUboMem = VK_NULL_HANDLE;
+    uint8_t* fgUboMap = nullptr;
+    // UBO regions (one host buffer): 0 SimpleU(level3), 16 SimpleU(level2), 32 SimpleU(expand),
+    // 48 SynthU(48B), 96 GmBlock(64B).
+    VkBuffer fgPartials = VK_NULL_HANDLE;  // 512 threads * 32 floats
+    VkDeviceMemory fgPartMem = VK_NULL_HANDLE;
+    float* fgPartMap = nullptr;
+    VkCommandPool fgCmdPool = VK_NULL_HANDLE;
+    VkCommandBuffer fgCmd = VK_NULL_HANDLE;
+    VkFence fgFence = VK_NULL_HANDLE;
+    // Edge-triggered objective dump (debug.pv.fgdump): each NEW value dumps the current pair.
+    // Read back luma/flow/synth content so zero-flow and copy-only synth show up as numbers.
+    VkBuffer fgDumpBuf = VK_NULL_HANDLE;
+    VkDeviceMemory fgDumpMem = VK_NULL_HANDLE;
+    uint8_t* fgDumpMap = nullptr;
+    int fgDumpToken = 0;
+    int fgPrevRingSlot = -1;
+    uint64_t fgPrevPairNs = 0;
+    VkDescriptorSet fgPresentDesc = VK_NULL_HANDLE;   // fgOut blit -> swapchain (p->setLayout)
+    VkPipeline fgBlitPlanes = VK_NULL_HANDLE;         // planes blit variant for the UNORM offscreen pass
+    VkDescriptorSet fgCopySets[3] = {};               // ring slot -> fgColor offscreen copy (bindings 0..3)
+    // Present-cadence HUD: host-formatted text (R/S/D per second + GPU ms), drawn top-left.
+    VkBuffer hudBuf = VK_NULL_HANDLE;
+    VkDeviceMemory hudMem = VK_NULL_HANDLE;
+    uint32_t* hudMap = nullptr;
+    VkDescriptorSetLayout hudSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout hudPipeLayout = VK_NULL_HANDLE;
+    VkDescriptorPool hudPool = VK_NULL_HANDLE;
+    VkDescriptorSet hudSet = VK_NULL_HANDLE;
+    VkPipeline hudPipe = VK_NULL_HANDLE;
+    // Worker thread plumbing: the loop notifies a pending pair; the chain consumes the newest.
+    std::thread fgThread;
+    std::mutex fgMtx;
+    std::condition_variable fgCv;
+    // The Vulkan spec requires a VkQueue to be externally synchronized: the FG worker and the
+    // present loop submit to the same queue from two threads, so every queue access goes
+    // through this. Adreno answers unlocked concurrent submits with INITIALIZATION_FAILED.
+    std::mutex queueMtx;
+    bool fgWake = false;
+    bool fgQuit = false;
+    struct FgPair {
+        uint64_t seq;
+        int ringSlot;
+        int model, range;
+    } fgPending{};
+    uint64_t fgSeq = 0;                   // pairs handed to the worker (fgMtx)
+    int fgThreadPairs = 0;                // worker-side: pairs consumed (thread-local state base)
+    float fgGm[6] = {};                   // worker-thread-private solved affine
 
     VkQueryPool queryPool = VK_NULL_HANDLE;
     bool haveTimestamps = false;
@@ -211,6 +298,8 @@ struct Presenter {
     std::atomic<uint64_t> nPresented{0};
     std::atomic<uint64_t> nBlend{0};
     std::atomic<uint64_t> nImport{0};
+    std::atomic<uint64_t> nSynth{0};
+    std::atomic<uint64_t> nDecode{0};
 
     bool ready = false;
 };
@@ -220,6 +309,18 @@ struct Presenter {
 #include "pv_vert.h"
 #include "pv_frag.h"
 #include "pv_frag_planes.h"
+#include "pv_hud.h"
+
+// Stage-2 classical frame generation (see framegen-vulkan.cpp for the engine description).
+// The presenter embeds the same seven compute shaders and runs them on its own device, so the
+// generated frames share the present queue with no cross-instance/cross-device buffers.
+#include "of3_luma_spv.h"
+#include "of3_downsample_spv.h"
+#include "of3_gm_reduce_spv.h"
+#include "of3_gm_prewarp_spv.h"
+#include "of3_flow_spv.h"
+#include "of3_expand_spv.h"
+#include "wfg_synth_spv.h"
 
 namespace {
 
@@ -694,6 +795,81 @@ int createDescriptorsAndPipeline(Presenter* p)
     };
     int rr = makePipeline(fs, p->pipeLayout, &p->blit);
     if(rr == 0) rr = makePipeline(fsp, p->pipeLayoutPlanes, &p->blitPlanes);
+    if(rr == 0) {
+        // Present-cadence HUD: host-visible 256B SSBO holding the last 60 present kinds
+        // (1 new real, 2 dup real, 3 synth), drawn as a bottom strip over every frame.
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = 256;
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        if(vkCreateBuffer(p->device, &bci, nullptr, &p->hudBuf) == VK_SUCCESS) {
+            VkMemoryRequirements mr{};
+            vkGetBufferMemoryRequirements(p->device, p->hudBuf, &mr);
+            uint32_t type = memType(p->phys, mr.memoryTypeBits,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = mr.size;
+            mai.memoryTypeIndex = type;
+            if(type != UINT32_MAX &&
+               vkAllocateMemory(p->device, &mai, nullptr, &p->hudMem) == VK_SUCCESS &&
+               vkBindBufferMemory(p->device, p->hudBuf, p->hudMem, 0) == VK_SUCCESS &&
+               vkMapMemory(p->device, p->hudMem, 0, VK_WHOLE_SIZE, 0, (void**)&p->hudMap) == VK_SUCCESS) {
+                VkDescriptorSetLayoutBinding lb{};
+                lb.binding = 0;
+                lb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                lb.descriptorCount = 1;
+                lb.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+                VkDescriptorSetLayoutCreateInfo lci{};
+                lci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+                lci.bindingCount = 1;
+                lci.pBindings = &lb;
+                if(vkCreateDescriptorSetLayout(p->device, &lci, nullptr, &p->hudSetLayout) == VK_SUCCESS) {
+                    VkPipelineLayoutCreateInfo plci{};
+                    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+                    plci.setLayoutCount = 1;
+                    plci.pSetLayouts = &p->hudSetLayout;
+                    if(vkCreatePipelineLayout(p->device, &plci, nullptr, &p->hudPipeLayout) == VK_SUCCESS) {
+                        VkDescriptorPoolSize ps{};
+                        ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        ps.descriptorCount = 1;
+                        VkDescriptorPoolCreateInfo pci{};
+                        pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+                        pci.maxSets = 1;
+                        pci.poolSizeCount = 1;
+                        pci.pPoolSizes = &ps;
+                        if(vkCreateDescriptorPool(p->device, &pci, nullptr, &p->hudPool) == VK_SUCCESS) {
+                            VkDescriptorSetAllocateInfo ai{};
+                            ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                            ai.descriptorPool = p->hudPool;
+                            ai.descriptorSetCount = 1;
+                            ai.pSetLayouts = &p->hudSetLayout;
+                            if(vkAllocateDescriptorSets(p->device, &ai, &p->hudSet) == VK_SUCCESS) {
+                                VkDescriptorBufferInfo dbi{ p->hudBuf, 0, VK_WHOLE_SIZE };
+                                VkWriteDescriptorSet w{};
+                                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                                w.dstSet = p->hudSet;
+                                w.dstBinding = 0;
+                                w.descriptorCount = 1;
+                                w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                                w.pBufferInfo = &dbi;
+                                vkUpdateDescriptorSets(p->device, 1, &w, 0, nullptr);
+                                VkShaderModule hud = moduleFromSpv(p->device, pv_hud_frag_spv,
+                                                                    pv_hud_frag_spv_word_count, "hud.frag");
+                                if(hud) {
+                                    rr = makePipeline(hud, p->hudPipeLayout, &p->hudPipe);
+                                    vkDestroyShaderModule(p->device, hud, nullptr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if(rr != 0 || !p->hudPipe)
+            PV_LOGW("HUD unavailable; cadence strip disabled");
+        rr = 0;    // HUD failure must not kill the present path
+    }
     vkDestroyShaderModule(p->device, vs, nullptr);
     vkDestroyShaderModule(p->device, fs, nullptr);
     vkDestroyShaderModule(p->device, fsp, nullptr);
@@ -1156,6 +1332,7 @@ void publishYuvFrame(Presenter* p, const uint8_t* data, size_t size,
     if(stride < w) stride = w;      // defensive: some codecs omit these keys
     if(slice < h) slice = h;
     if(!p->ringReady && ensureYuvRing(p, w, h) != 0) return;
+    p->nDecode++;
     static int cf_logged = 0;
     if(cf_logged++ < 3)
         PV_LOGI("yuv frame %dx%d stride=%d slice=%d cf=0x%x size=%zu",
@@ -1176,7 +1353,970 @@ void publishYuvFrame(Presenter* p, const uint8_t* data, size_t size,
         std::lock_guard<std::mutex> lk(p->pubMutex);
         p->yuvPrev = cur >= 0 ? cur : slot;
         p->yuvNewest = slot;
+        p->vidW = (uint32_t)w;
+        p->vidH = (uint32_t)h;
         p->dirty.store(true);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stage-2 classical frame generation, presenter-integrated.
+//
+// Pipeline per decoded pair (prev, curr), seven subgroup-free Vulkan 1.1 compute dispatches:
+//   luma x2 -> downsample pyramid -> gm_reduce (CPU solves the 6x6) -> gm_prewarp -> flow
+//   (coarse->fine, 1/4-res finest) -> expand (+GM add-back, fwd/bwd) -> wfg_synth (alpha).
+// The real frame is presented the instant it is decoded; synthetic frames are shown on the
+// swapchain slots in between. Everything runs on the presenter's device/queue.
+//
+// debug.pv.fg      0 off, 1 extrapolate (alpha 1.5), 2 early-midpoint (alpha 0.35)
+// debug.pv.fgalpha permille override of alpha (0 = mode default)
+// debug.pv.fgfs    permille flowScale for the synth (default 100 = 1.0)
+// debug.pv.gm      0 disables the global-motion stage (identity affine; prewarp no-ops)
+// ---------------------------------------------------------------------------------------------
+
+static float halfToFloat(uint16_t h)
+{    uint32_t s = (uint32_t)(h >> 15) << 31;
+    uint32_t e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
+    uint32_t bits;
+    if(!e) bits = s;                                  // zero / denormal: report as 0
+    else if(e == 31) bits = s | 0x7f800000u | (m << 13);
+    else bits = s | ((e - 15u + 127u) << 23) | (m << 13);
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+static uint64_t pvNowNs()
+{
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+int fgCreateImage(Presenter* p, Presenter::FgImage* img, uint32_t w, uint32_t h,
+                  VkFormat fmt, VkImageUsageFlags usage)
+{
+    img->w = w; img->h = h;
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = fmt;
+    ici.extent = { w, h, 1 };
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkResult r = vkCreateImage(p->device, &ici, nullptr, &img->image);
+    if(r != VK_SUCCESS) { PV_LOGE("fg vkCreateImage: %s", vkstr(r)); return -1; }
+
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(p->device, img->image, &req);
+    uint32_t type = memType(p->phys, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if(type == UINT32_MAX) type = memType(p->phys, req.memoryTypeBits, 0);
+    if(type == UINT32_MAX) { PV_LOGE("fg no memory type"); return -1; }
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = type;
+    r = vkAllocateMemory(p->device, &mai, nullptr, &img->memory);
+    if(r != VK_SUCCESS) { PV_LOGE("fg vkAllocateMemory: %s", vkstr(r)); return -1; }
+    vkBindImageMemory(p->device, img->image, img->memory, 0);
+
+    VkImageViewCreateInfo vci{};
+    vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vci.image = img->image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = fmt;
+    vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    r = vkCreateImageView(p->device, &vci, nullptr, &img->view);
+    if(r != VK_SUCCESS) { PV_LOGE("fg vkCreateImageView: %s", vkstr(r)); return -1; }
+    return 0;
+}
+
+void fgDestroyImage(Presenter* p, Presenter::FgImage* img)
+{
+    if(img->view) vkDestroyImageView(p->device, img->view, nullptr);
+    if(img->image) vkDestroyImage(p->device, img->image, nullptr);
+    if(img->memory) vkFreeMemory(p->device, img->memory, nullptr);
+    *img = Presenter::FgImage{};
+}
+
+// Combined-image descriptor write. storage=true writes an image (no sampler).
+void fgWriteImg(Presenter* p, VkDescriptorSet set, uint32_t binding, VkImageView view, bool storage)
+{
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = set;
+    w.dstBinding = binding;
+    w.descriptorCount = 1;
+    if(storage) {
+        VkDescriptorImageInfo ii{ VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL };
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        w.pImageInfo = &ii;
+    } else {
+        VkDescriptorImageInfo ii{ p->plainSampler, view, VK_IMAGE_LAYOUT_GENERAL };
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &ii;
+    }
+    vkUpdateDescriptorSets(p->device, 1, &w, 0, nullptr);
+}
+
+void fgWriteUbo(Presenter* p, VkDescriptorSet set, uint32_t binding, VkDeviceSize off, VkDeviceSize size)
+{
+    VkDescriptorBufferInfo bi{ p->fgUbo, off, size };
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = set;
+    w.dstBinding = binding;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    w.pBufferInfo = &bi;
+    vkUpdateDescriptorSets(p->device, 1, &w, 0, nullptr);
+}
+
+// Compute-only memory barrier: shader write -> next dispatch's read/write.
+void fgMemBarrier(VkCommandBuffer cb)
+{
+    VkMemoryBarrier mb{};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &mb, 0, nullptr, 0, nullptr);
+}
+
+void fgThreadFunc(Presenter* p);
+
+int fgInit(Presenter* p, uint32_t w, uint32_t h)
+{
+    PV_LOGI("fg init %ux%u", w, h);
+    VkFormat lumaFmt = VK_FORMAT_R32_SFLOAT;
+    VkFormat flowFmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+    // Deterministic UNORM for every FG intermediate: sRGB views would spec-decode on sample and
+    // skew the luma/synthesis math, and sRGB attachment stores are driver-dependent. The
+    // swapchain may be _SRGB (this surface offers no UNORM variant; Adreno presents it
+    // passthrough), so the FG render pass gets its own compatible pipeline.
+    VkFormat colorFmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(p->phys, lumaFmt, &fp);
+    if(!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) lumaFmt = VK_FORMAT_R16_SFLOAT;
+    vkGetPhysicalDeviceFormatProperties(p->phys, flowFmt, &fp);
+    if(!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+        PV_LOGE("fg: no rgba16f storage (features=0x%x)", (unsigned)fp.optimalTilingFeatures);
+        return -1;
+    }
+
+    // -- render pass + framebuffers for the offscreen RGBA copies of the real frames --
+    VkAttachmentDescription ca{};
+    ca.format = colorFmt;
+    ca.samples = VK_SAMPLE_COUNT_1_BIT;
+    ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    ca.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ca.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkAttachmentReference ref{ 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkRenderPassCreateInfo rpci{};
+    rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpci.attachmentCount = 1;
+    rpci.pAttachments = &ca;
+    rpci.subpassCount = 1;
+    rpci.pSubpasses = &sub;
+    PV_TRY(vkCreateRenderPass(p->device, &rpci, nullptr, &p->fgRenderPass));
+
+    for(int i = 0; i < 3; i++) {
+        if(fgCreateImage(p, &p->fgColor[i], w, h, colorFmt,
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
+        VkFramebufferCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fci.renderPass = p->fgRenderPass;
+        fci.attachmentCount = 1;
+        fci.pAttachments = &p->fgColor[i].view;
+        fci.width = w;
+        fci.height = h;
+        fci.layers = 1;
+        PV_TRY(vkCreateFramebuffer(p->device, &fci, nullptr, &p->fgFB[i]));
+    }
+    if(fgCreateImage(p, &p->fgOut, w, h, colorFmt,
+                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
+
+    // -- luma pyramids (levels 0..3) --
+    uint32_t lw = w, lh = h;
+    for(int i = 0; i < 4; i++) {
+        if(fgCreateImage(p, &p->fgLumaP[i], lw, lh, lumaFmt,
+                         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
+        if(fgCreateImage(p, &p->fgLumaC[i], lw, lh, lumaFmt,
+                         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
+        if(i >= 2) {
+            // Stabilised curr luma exists only for the two levels the flow search runs on.
+            if(fgCreateImage(p, &p->fgCStab[i - 2], lw, lh, lumaFmt,
+                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
+        }
+        lw = (lw + 1) / 2; lh = (lh + 1) / 2;
+    }
+    // lw/lh are now level-3 dims (160x90 for 720p).
+    if(fgCreateImage(p, &p->fgFlowZero, lw, lh, flowFmt,
+                     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0) return -1;
+    if(fgCreateImage(p, &p->fgFlowLv[0], lw, lh, flowFmt,
+                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
+    uint32_t fw = lw * 2, fh = lh * 2;   // level-2 dims
+    if(fgCreateImage(p, &p->fgFlowLv[1], fw, fh, flowFmt,
+                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
+    if(fgCreateImage(p, &p->fgFwd, w, h, flowFmt,
+                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
+    if(fgCreateImage(p, &p->fgBwd, w, h, flowFmt,
+                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
+
+    // -- descriptor layout: identical to the standalone engine (see framegen-vulkan.cpp) --
+    VkDescriptorSetLayoutBinding binds[9]{};
+    binds[0].binding = 0; binds[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    binds[1].binding = 1; binds[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    binds[2].binding = 16; binds[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    for(int i = 0; i < 4; i++) {
+        binds[3 + i].binding = 32u + (uint32_t)i;
+        binds[3 + i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    }
+    for(int i = 0; i < 2; i++) {
+        binds[7 + i].binding = 48u + (uint32_t)i;
+        binds[7 + i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    }
+    for(int i = 0; i < 9; i++) { binds[i].descriptorCount = 1; binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; }
+    VkDescriptorSetLayoutCreateInfo dslci{};
+    dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslci.bindingCount = 9;
+    dslci.pBindings = binds;
+    PV_TRY(vkCreateDescriptorSetLayout(p->device, &dslci, nullptr, &p->fgSetLayout));
+
+    VkPipelineLayoutCreateInfo plci{};
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &p->fgSetLayout;
+    PV_TRY(vkCreatePipelineLayout(p->device, &plci, nullptr, &p->fgPipeLayout));
+
+    VkDescriptorPoolSize sizes[4]{};
+    sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;        sizes[0].descriptorCount = 2 * 15;
+    sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; sizes[1].descriptorCount = 4 * 15;
+    sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;          sizes[2].descriptorCount = 2 * 15;
+    sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;        sizes[3].descriptorCount = 15;
+    VkDescriptorPoolCreateInfo dpci{};
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = 15;
+    dpci.poolSizeCount = 4;
+    dpci.pPoolSizes = sizes;
+    PV_TRY(vkCreateDescriptorPool(p->device, &dpci, nullptr, &p->fgDescPool));
+
+    VkDescriptorSetLayout layouts[15];
+    for(int i = 0; i < 15; i++) layouts[i] = p->fgSetLayout;
+    VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = p->fgDescPool;
+    dsai.descriptorSetCount = 15;
+    dsai.pSetLayouts = layouts;
+    PV_TRY(vkAllocateDescriptorSets(p->device, &dsai, p->fgSets));
+
+    // -- pipelines from the embedded SPIR-V --
+    const struct { const uint32_t* code; uint32_t words; const char* what; } blobs[7] = {
+        { of3_luma_spv,        of3_luma_spv_word_count,        "of3_luma" },
+        { of3_downsample_spv,  of3_downsample_spv_word_count,  "of3_downsample" },
+        { of3_gm_reduce_spv,   of3_gm_reduce_spv_word_count,   "of3_gm_reduce" },
+        { of3_gm_prewarp_spv,  of3_gm_prewarp_spv_word_count,  "of3_gm_prewarp" },
+        { of3_flow_spv,        of3_flow_spv_word_count,        "of3_flow" },
+        { of3_expand_spv,      of3_expand_spv_word_count,      "of3_expand" },
+        { wfg_synth_spv,       wfg_synth_spv_word_count,       "wfg_synth" },
+    };
+    for(int i = 0; i < 7; i++) {
+        VkShaderModule m = moduleFromSpv(p->device, blobs[i].code, blobs[i].words, blobs[i].what);
+        if(!m) return -1;
+        VkComputePipelineCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpci.stage.module = m;
+        cpci.stage.pName = "main";
+        cpci.layout = p->fgPipeLayout;
+        VkResult r = vkCreateComputePipelines(p->device, VK_NULL_HANDLE, 1, &cpci, nullptr, &p->fgPipes[i]);
+        vkDestroyShaderModule(p->device, m, nullptr);
+        if(r != VK_SUCCESS) { PV_LOGE("fg pipeline %s: %s", blobs[i].what, vkstr(r)); return -1; }
+    }
+
+    // -- planes-blit variant bound to the UNORM fgRenderPass (same shader and layout) --
+    {
+        VkShaderModule vs = moduleFromSpv(p->device, pv_blit_vert_spv, pv_blit_vert_spv_word_count, "blit.vert");
+        VkShaderModule fsp = moduleFromSpv(p->device, pv_blit_planes_frag_spv,
+                                          pv_blit_planes_frag_spv_word_count, "blit_planes.frag");
+        if(!vs || !fsp) return -1;
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vs;
+        stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fsp;
+        stages[1].pName = "main";
+        VkPipelineVertexInputStateCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        VkPipelineInputAssemblyStateCreateInfo ia{};
+        ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vps{};
+        vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vps.viewportCount = 1;
+        vps.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = 0xf;
+        VkPipelineColorBlendStateCreateInfo cb{};
+        cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cb.attachmentCount = 1;
+        cb.pAttachments = &cba;
+        VkDynamicState dyn[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+        VkPipelineDynamicStateCreateInfo ds{};
+        ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        ds.dynamicStateCount = 2;
+        ds.pDynamicStates = dyn;
+        VkGraphicsPipelineCreateInfo gp{};
+        gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gp.renderPass = p->fgRenderPass;
+        gp.stageCount = 2;
+        gp.pStages = stages;
+        gp.pVertexInputState = &vi;
+        gp.pInputAssemblyState = &ia;
+        gp.pViewportState = &vps;
+        gp.pRasterizationState = &rs;
+        gp.pMultisampleState = &ms;
+        gp.pColorBlendState = &cb;
+        gp.pDynamicState = &ds;
+        gp.layout = p->pipeLayoutPlanes;
+        VkResult r = vkCreateGraphicsPipelines(p->device, VK_NULL_HANDLE, 1, &gp, nullptr, &p->fgBlitPlanes);
+        vkDestroyShaderModule(p->device, vs, nullptr);
+        vkDestroyShaderModule(p->device, fsp, nullptr);
+        if(r != VK_SUCCESS) { PV_LOGE("fg planes pipeline: %s", vkstr(r)); return -1; }
+    }
+
+    // -- host-visible UBO (256B) and partials SSBO (512 * 32 floats) --
+    {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = 256;
+        bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+        PV_TRY(vkCreateBuffer(p->device, &bci, nullptr, &p->fgUbo));
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(p->device, p->fgUbo, &req);
+        uint32_t type = memType(p->phys, req.memoryTypeBits,
+                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if(type == UINT32_MAX) { PV_LOGE("fg: no host-visible UBO memory"); return -1; }
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = type;
+        PV_TRY(vkAllocateMemory(p->device, &mai, nullptr, &p->fgUboMem));
+        vkBindBufferMemory(p->device, p->fgUbo, p->fgUboMem, 0);
+        PV_TRY(vkMapMemory(p->device, p->fgUboMem, 0, VK_WHOLE_SIZE, 0, (void**)&p->fgUboMap));
+        memset(p->fgUboMap, 0, 256);
+    }
+    {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = 512ull * 32 * sizeof(float);
+        bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        PV_TRY(vkCreateBuffer(p->device, &bci, nullptr, &p->fgPartials));
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(p->device, p->fgPartials, &req);
+        uint32_t type = memType(p->phys, req.memoryTypeBits,
+                                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if(type == UINT32_MAX) { PV_LOGE("fg: no host-visible SSBO memory"); return -1; }
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = type;
+        PV_TRY(vkAllocateMemory(p->device, &mai, nullptr, &p->fgPartMem));
+        vkBindBufferMemory(p->device, p->fgPartials, p->fgPartMem, 0);
+        PV_TRY(vkMapMemory(p->device, p->fgPartMem, 0, VK_WHOLE_SIZE, 0, (void**)&p->fgPartMap));
+    }
+
+    // -- per-stage descriptor sets --
+    // UBO region offsets: 0 SimpleU(level3), 16 SimpleU(level2), 32 SimpleU(expand), 48 SynthU,
+    // 96 GmBlock. All sets get binding 0; only reduce/prewarp/expand also use binding 1.
+    // fgColor roles are rebound per pair by the worker (fgRunPair); the initial bindings only
+    // need to be valid, not current.
+    fgWriteUbo(p, p->fgSets[0], 0, 32, 16);
+    fgWriteUbo(p, p->fgSets[1], 0, 32, 16);
+    fgWriteImg(p, p->fgSets[0], 32, p->fgColor[2].view, false);
+    fgWriteImg(p, p->fgSets[0], 48, p->fgLumaP[0].view, true);
+    fgWriteImg(p, p->fgSets[1], 32, p->fgColor[0].view, false);
+    fgWriteImg(p, p->fgSets[1], 48, p->fgLumaC[0].view, true);
+    for(int lvl = 0; lvl < 3; lvl++) {
+        fgWriteUbo(p, p->fgSets[2 + lvl], 0, 32, 16);
+        fgWriteImg(p, p->fgSets[2 + lvl], 32, p->fgLumaP[lvl].view, false);
+        fgWriteImg(p, p->fgSets[2 + lvl], 48, p->fgLumaP[lvl + 1].view, true);
+        fgWriteUbo(p, p->fgSets[5 + lvl], 0, 32, 16);
+        fgWriteImg(p, p->fgSets[5 + lvl], 32, p->fgLumaC[lvl].view, false);
+        fgWriteImg(p, p->fgSets[5 + lvl], 48, p->fgLumaC[lvl + 1].view, true);
+    }
+    fgWriteUbo(p, p->fgSets[8], 0, 0, 16);
+    fgWriteUbo(p, p->fgSets[8], 1, 96, 64);
+    {
+        VkDescriptorBufferInfo bi{ p->fgPartials, 0, VK_WHOLE_SIZE };
+        VkWriteDescriptorSet w{};
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = p->fgSets[8];
+        w.dstBinding = 16;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w.pBufferInfo = &bi;
+        vkUpdateDescriptorSets(p->device, 1, &w, 0, nullptr);
+    }
+    fgWriteImg(p, p->fgSets[8], 32, p->fgLumaP[3].view, false);
+    fgWriteImg(p, p->fgSets[8], 33, p->fgLumaC[3].view, false);
+    for(int i = 0; i < 2; i++) {   // prewarp L3, L2: fgCStab[1]=L3, fgCStab[0]=L2
+        fgWriteUbo(p, p->fgSets[9 + i], 1, 96, 64);
+        fgWriteImg(p, p->fgSets[9 + i], 32, p->fgLumaC[3 - i].view, false);
+        fgWriteImg(p, p->fgSets[9 + i], 48, p->fgCStab[1 - i].view, true);
+    }
+    // flow L3 (predictor = zero field), flow L2 (predictor = solved L3 flow).
+    fgWriteUbo(p, p->fgSets[11], 0, 0, 16);
+    fgWriteImg(p, p->fgSets[11], 32, p->fgLumaP[3].view, false);
+    fgWriteImg(p, p->fgSets[11], 33, p->fgCStab[1].view, false);
+    fgWriteImg(p, p->fgSets[11], 34, p->fgFlowZero.view, false);
+    fgWriteImg(p, p->fgSets[11], 48, p->fgFlowLv[0].view, true);
+    fgWriteUbo(p, p->fgSets[12], 0, 16, 16);
+    fgWriteImg(p, p->fgSets[12], 32, p->fgLumaP[2].view, false);
+    fgWriteImg(p, p->fgSets[12], 33, p->fgCStab[0].view, false);
+    fgWriteImg(p, p->fgSets[12], 34, p->fgFlowLv[0].view, false);
+    fgWriteImg(p, p->fgSets[12], 48, p->fgFlowLv[1].view, true);
+    fgWriteUbo(p, p->fgSets[13], 0, 32, 16);
+    fgWriteUbo(p, p->fgSets[13], 1, 96, 64);
+    fgWriteImg(p, p->fgSets[13], 32, p->fgFlowLv[1].view, false);
+    fgWriteImg(p, p->fgSets[13], 48, p->fgFwd.view, true);
+    fgWriteImg(p, p->fgSets[13], 49, p->fgBwd.view, true);
+    fgWriteUbo(p, p->fgSets[14], 0, 48, 48);
+    fgWriteImg(p, p->fgSets[14], 32, p->fgColor[2].view, false);
+    fgWriteImg(p, p->fgSets[14], 33, p->fgColor[0].view, false);
+    // wfg_synth: uFlowFwd = F10 (curr->prev) = the NEGATED field = fgBwd.
+    fgWriteImg(p, p->fgSets[14], 34, p->fgBwd.view, false);
+    fgWriteImg(p, p->fgSets[14], 35, p->fgFwd.view, false);
+    fgWriteImg(p, p->fgSets[14], 48, p->fgOut.view, true);
+
+    // -- present-side blit set for fgOut (p->setLayout: binding 0 = curr) --
+    {
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = p->descPool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &p->setLayout;
+        PV_TRY(vkAllocateDescriptorSets(p->device, &ai, &p->fgPresentDesc));
+        VkDescriptorImageInfo ii{ p->plainSampler, p->fgOut.view, VK_IMAGE_LAYOUT_GENERAL };
+        VkWriteDescriptorSet w{};
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = p->fgPresentDesc;
+        w.dstBinding = 0;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &ii;
+        vkUpdateDescriptorSets(p->device, 1, &w, 0, nullptr);
+    }
+
+    // -- copy sets: one per ring slot, bound once. The worker's offscreen copy uses these
+    // instead of the ring's own descP, whose prev-bindings the render loop rebinds in flight.
+    // Bindings 2/3 (prev) self-bind to the same slot so nothing is left unbound.
+    for(int s = 0; s < 3; s++) {
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = p->descPoolPlanes;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &p->setLayoutPlanes;
+        PV_TRY(vkAllocateDescriptorSets(p->device, &ai, &p->fgCopySets[s]));
+        VkDescriptorImageInfo ii[4]{};
+        for(int b = 0; b < 4; b++) {
+            ii[b].sampler = p->plainSampler;
+            ii[b].imageView = (b % 2 == 0) ? p->yuvRing[s].viewY : p->yuvRing[s].viewUV;
+            ii[b].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+        VkWriteDescriptorSet w[4]{};
+        for(int b = 0; b < 4; b++) {
+            w[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[b].dstSet = p->fgCopySets[s];
+            w[b].dstBinding = (uint32_t)b;
+            w[b].descriptorCount = 1;
+            w[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w[b].pImageInfo = &ii[b];
+        }
+        vkUpdateDescriptorSets(p->device, 4, w, 0, nullptr);
+    }
+
+    // -- FG command buffer --
+    VkCommandPoolCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = p->qfam;
+    PV_TRY(vkCreateCommandPool(p->device, &pci, nullptr, &p->fgCmdPool));
+    VkCommandBufferAllocateInfo cbai{};
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = p->fgCmdPool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    PV_TRY(vkAllocateCommandBuffers(p->device, &cbai, &p->fgCmd));
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    PV_TRY(vkCreateFence(p->device, &fci, nullptr, &p->fgFence));
+
+    // -- one-time setup: everything to GENERAL, clear the flat predictor --
+    vkWaitForFences(p->device, 1, &p->fgFence, VK_TRUE, UINT64_MAX);
+    vkResetCommandBuffer(p->fgCmd, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(p->fgCmd, &bi);
+    VkImageMemoryBarrier b[32];
+    int nb = 0;
+    auto toGeneral = [&](VkImage img) {
+        VkImageMemoryBarrier ib{};
+        ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = img;
+        ib.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        b[nb++] = ib;
+    };
+    for(int i = 0; i < 3; i++) toGeneral(p->fgColor[i].image);
+    toGeneral(p->fgOut.image);
+    for(int i = 0; i < 4; i++) { toGeneral(p->fgLumaP[i].image); toGeneral(p->fgLumaC[i].image); }
+    for(int i = 0; i < 2; i++) toGeneral(p->fgCStab[i].image);
+    toGeneral(p->fgFlowZero.image);
+    for(int i = 0; i < 2; i++) toGeneral(p->fgFlowLv[i].image);
+    toGeneral(p->fgFwd.image);
+    toGeneral(p->fgBwd.image);
+    vkCmdPipelineBarrier(p->fgCmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr, nb, b);
+    VkClearColorValue z{};
+    vkCmdClearColorImage(p->fgCmd, p->fgFlowZero.image, VK_IMAGE_LAYOUT_GENERAL, &z, 1,
+                         &b[0].subresourceRange);
+    vkEndCommandBuffer(p->fgCmd);
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &p->fgCmd;
+    {
+        std::lock_guard<std::mutex> lk(p->queueMtx);
+        if(vkQueueSubmit(p->queue, 1, &si, p->fgFence) != VK_SUCCESS) return -1;
+    }
+    vkWaitForFences(p->device, 1, &p->fgFence, VK_TRUE, UINT64_MAX);
+
+    p->fgReady = true;
+    PV_LOGI("fg ready: luma=%d flow=%d color=%d", (int)lumaFmt, (int)flowFmt, (int)colorFmt);
+    p->fgThread = std::thread(fgThreadFunc, p);
+    return 0;
+}
+
+void fgDestroy(Presenter* p)
+{
+    if(!p->fgReady && !p->fgCmdPool) return;
+    {
+        std::lock_guard<std::mutex> lk(p->fgMtx);
+        p->fgQuit = true;
+    }
+    p->fgCv.notify_all();
+    if(p->fgThread.joinable()) p->fgThread.join();
+    if(p->fgDumpBuf) vkDestroyBuffer(p->device, p->fgDumpBuf, nullptr);
+    if(p->fgDumpMem) {
+        if(p->fgDumpMap) vkUnmapMemory(p->device, p->fgDumpMem);
+        vkFreeMemory(p->device, p->fgDumpMem, nullptr);
+    }
+    if(p->fgCmdPool) {
+        vkWaitForFences(p->device, 1, &p->fgFence, VK_TRUE, UINT64_MAX);
+        vkDestroyCommandPool(p->device, p->fgCmdPool, nullptr);
+        p->fgCmdPool = VK_NULL_HANDLE;
+    }
+    if(p->fgFence) { vkDestroyFence(p->device, p->fgFence, nullptr); p->fgFence = VK_NULL_HANDLE; }
+    for(int i = 0; i < 7; i++)
+        if(p->fgPipes[i]) vkDestroyPipeline(p->device, p->fgPipes[i], nullptr);
+    if(p->fgBlitPlanes) { vkDestroyPipeline(p->device, p->fgBlitPlanes, nullptr); p->fgBlitPlanes = VK_NULL_HANDLE; }
+    if(p->fgPipeLayout) vkDestroyPipelineLayout(p->device, p->fgPipeLayout, nullptr);
+    if(p->fgDescPool) vkDestroyDescriptorPool(p->device, p->fgDescPool, nullptr);
+    if(p->fgSetLayout) vkDestroyDescriptorSetLayout(p->device, p->fgSetLayout, nullptr);
+    for(int i = 0; i < 3; i++) {
+        if(p->fgFB[i]) vkDestroyFramebuffer(p->device, p->fgFB[i], nullptr);
+        fgDestroyImage(p, &p->fgColor[i]);
+    }
+    fgDestroyImage(p, &p->fgOut);
+    for(int i = 0; i < 4; i++) { fgDestroyImage(p, &p->fgLumaP[i]); fgDestroyImage(p, &p->fgLumaC[i]); }
+    for(int i = 0; i < 2; i++) fgDestroyImage(p, &p->fgCStab[i]);
+    fgDestroyImage(p, &p->fgFlowZero);
+    for(int i = 0; i < 2; i++) fgDestroyImage(p, &p->fgFlowLv[i]);
+    fgDestroyImage(p, &p->fgFwd);
+    fgDestroyImage(p, &p->fgBwd);
+    if(p->fgRenderPass) { vkDestroyRenderPass(p->device, p->fgRenderPass, nullptr); p->fgRenderPass = VK_NULL_HANDLE; }
+    if(p->fgUboMap) { vkUnmapMemory(p->device, p->fgUboMem); p->fgUboMap = nullptr; }
+    if(p->fgUbo) vkDestroyBuffer(p->device, p->fgUbo, nullptr);
+    if(p->fgUboMem) vkFreeMemory(p->device, p->fgUboMem, nullptr);
+    if(p->fgPartMap) { vkUnmapMemory(p->device, p->fgPartMem); p->fgPartMap = nullptr; }
+    if(p->fgPartials) vkDestroyBuffer(p->device, p->fgPartials, nullptr);
+    if(p->fgPartMem) vkFreeMemory(p->device, p->fgPartMem, nullptr);
+    p->fgReady = false;
+    p->fgOutReady.store(0, std::memory_order_release);
+    p->fgSeq = 0;
+    p->fgThreadPairs = 0;
+    for(int i = 0; i < 6; i++) p->fgGm[i] = 0.0f;
+}
+
+// Solve the 6x6 normal equations accumulated by of3_gm_reduce and compose the result onto the
+// running affine. Inverse-compositional affine: W(x) = A(q) + 0.5 + t, q = x - 0.5,
+// A = I + P. Update: A_new = A_old * A_delta^-1, t_new = t_old - A_new * t_delta.
+void fgSolveGm(Presenter* p, float covMin)
+{
+    // Sum the 512 partials (each: 21 H upper-tri, 6 b, coverage, resid, 5 pad).
+    double H[6][6] = {}, b[6] = {};
+    double cov = 0.0, resid = 0.0;
+    for(uint32_t t = 0; t < 512; t++) {
+        const float* a = p->fgPartMap + t * 32;
+        for(uint32_t k = 0; k < 21; k++) {
+            uint32_t row = 0, col = 0, idx = k;
+            while(idx > row) { idx -= row + 1; row++; }
+            col = k - row * (row + 1) / 2;
+            H[row][col] += (double)a[k];
+            H[col][row] = H[row][col];
+        }
+        for(uint32_t i = 0; i < 6; i++) b[i] += (double)a[21 + i];
+        cov += (double)a[27];
+        resid += (double)a[28];
+    }
+    if(cov < (double)covMin) {
+        // Scene cut or no usable data: reset to identity rather than fitting garbage.
+        for(int i = 0; i < 6; i++) p->fgGm[i] = 0.0f;
+        return;
+    }
+    // LM damping + Gaussian elimination on (H + lambda I) x = b.
+    double lam = 1e-4;
+    for(int i = 0; i < 6; i++) H[i][i] += lam * (H[i][i] > 0 ? H[i][i] : 1.0);
+    double x[6];
+    for(int i = 0; i < 6; i++) x[i] = b[i];
+    for(int col = 0; col < 6; col++) {
+        int piv = col;
+        for(int r = col + 1; r < 6; r++)
+            if(std::abs(H[r][col]) > std::abs(H[piv][col])) piv = r;
+        if(std::abs(H[piv][col]) < 1e-12) { x[col] = 0; continue; }
+        if(piv != col) {
+            for(int c = 0; c < 6; c++) std::swap(H[col][c], H[piv][c]);
+            std::swap(x[col], x[piv]);
+        }
+        for(int r = col + 1; r < 6; r++) {
+            double f = H[r][col] / H[col][col];
+            if(f == 0) continue;
+            for(int c = col; c < 6; c++) H[r][c] -= f * H[col][c];
+            x[r] -= f * x[col];
+        }
+    }
+    double dp[6];
+    for(int r = 5; r >= 0; r--) {
+        double s = x[r];
+        for(int c = r + 1; c < 6; c++) s -= H[r][c] * dp[c];
+        dp[r] = (std::abs(H[r][r]) > 1e-12) ? s / H[r][r] : 0.0;
+    }
+    // A_old, A_delta from parameter vectors.
+    float a11 = 1.0f + p->fgGm[0], a12 = p->fgGm[2];
+    float a21 = p->fgGm[1],         a22 = 1.0f + p->fgGm[3];
+    float d11 = 1.0f + (float)dp[0], d12 = (float)dp[2];
+    float d21 = (float)dp[1],        d22 = 1.0f + (float)dp[3];
+    float det = d11 * d22 - d12 * d21;
+    if(std::abs(det) < 1e-9f) return;   // degenerate update: keep the previous estimate
+    float i11 = d22 / det, i12 = -d12 / det, i21 = -d21 / det, i22 = d11 / det;
+    // A_new = A_old * A_delta^-1
+    float n11 = a11 * i11 + a12 * i21, n12 = a11 * i12 + a12 * i22;
+    float n21 = a21 * i11 + a22 * i21, n22 = a21 * i12 + a22 * i22;
+    float tdx = (float)dp[4], tdy = (float)dp[5];
+    float tx = p->fgGm[4] - (n11 * tdx + n12 * tdy);
+    float ty = p->fgGm[5] - (n21 * tdx + n22 * tdy);
+    p->fgGm[0] = n11 - 1.0f; p->fgGm[1] = n21; p->fgGm[2] = n12; p->fgGm[3] = n22 - 1.0f;
+    p->fgGm[4] = tx; p->fgGm[5] = ty;
+    if(p->fgPairsDone < 4)
+        PV_LOGI("fg gm: d=[%.4f %.4f %.4f %.4f %.5f %.5f] cov=%.0f resid=%.5f",
+                dp[0], dp[1], dp[2], dp[3], dp[4], dp[5], cov, resid / (cov + 1.0));
+    p->fgPairsDone++;
+}
+
+void fgDispatch(Presenter* p, VkCommandBuffer cb, int pipeIdx, VkDescriptorSet set, uint32_t gx, uint32_t gy)
+{
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->fgPipes[pipeIdx]);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->fgPipeLayout, 0, 1, &set, 0, nullptr);
+    vkCmdDispatch(cb, gx, gy, 1);
+}
+
+void fgSubmitWait(Presenter* p)
+{
+    vkEndCommandBuffer(p->fgCmd);
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &p->fgCmd;
+    {
+        std::lock_guard<std::mutex> lk(p->queueMtx);
+        if(vkQueueSubmit(p->queue, 1, &si, p->fgFence) != VK_SUCCESS) { PV_LOGE("fg submit failed"); return; }
+    }
+    vkWaitForFences(p->device, 1, &p->fgFence, VK_TRUE, UINT64_MAX);
+}
+
+// Process one consumed pair on the WORKER thread: copy the newest ring slot into
+// fgColor[seq % 3] (unrotated — rotation is a present-side concern), and when a previous copy
+// exists run the flow chain for (prev, curr) and synthesize the in-between frame at `alpha`.
+// All Vulkan work is submitted from this thread; the present loop only ever reads fgOut AFTER
+// fgOutSeq was bumped, which happens only once this thread's fence confirmed GPU completion.
+void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range)
+{
+    const int curr = (int)(seq % 3);
+    const int prevSlot = (int)((seq + 2) % 3);   // (seq - 1) mod 3
+    const bool havePrev = seq > 1;
+    const bool gmOn = propInt("debug.pv.gm", 1) != 0;
+    float alpha = (float)propInt("debug.pv.fgalpha", 0) / 1000.0f;
+    if(alpha <= 0.0f) alpha = (propInt("debug.pv.fg", 2) == 1) ? 1.5f : 0.35f;
+
+    // Pair roles rotate: refresh the descriptors that name the fgColor slots.
+    fgWriteImg(p, p->fgSets[0], 32, p->fgColor[prevSlot].view, false);
+    fgWriteImg(p, p->fgSets[1], 32, p->fgColor[curr].view, false);
+    fgWriteImg(p, p->fgSets[14], 32, p->fgColor[prevSlot].view, false);
+    fgWriteImg(p, p->fgSets[14], 33, p->fgColor[curr].view, false);
+
+    vkResetCommandBuffer(p->fgCmd, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(p->fgCmd, &bi);
+
+    // 1. Offscreen RGBA copy of the newest real frame, via this slot's dedicated copy set.
+    VkClearValue clear{};
+    clear.color = { { 0.f, 0.f, 0.f, 1.f } };
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = p->fgRenderPass;
+    rbi.framebuffer = p->fgFB[curr];
+    rbi.renderArea.extent = { p->fgColor[curr].w, p->fgColor[curr].h };
+    rbi.clearValueCount = 1;
+    rbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(p->fgCmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport vp{ 0.f, 0.f, (float)p->fgColor[curr].w, (float)p->fgColor[curr].h, 0.f, 1.f };
+    VkRect2D sc{ {0, 0}, rbi.renderArea.extent };
+    vkCmdSetViewport(p->fgCmd, 0, 1, &vp);
+    vkCmdSetScissor(p->fgCmd, 0, 1, &sc);
+    int pc[5] = { 0, 0, 0, model, range };
+    vkCmdBindPipeline(p->fgCmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->fgBlitPlanes);
+    vkCmdBindDescriptorSets(p->fgCmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeLayoutPlanes,
+                            0, 1, &p->fgCopySets[ringSlot], 0, nullptr);
+    vkCmdPushConstants(p->fgCmd, p->pipeLayoutPlanes, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), pc);
+    vkCmdDraw(p->fgCmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(p->fgCmd);
+
+    if(!havePrev) {
+        fgSubmitWait(p);
+        return;
+    }
+
+    // Graphics write -> compute read.
+    {
+        VkImageMemoryBarrier ib{};
+        ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = p->fgColor[curr].image;
+        ib.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        ib.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(p->fgCmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
+    }
+
+    // 2. Luma pair at full res, then the downsample pyramids.
+    fgDispatch(p, p->fgCmd, 0, p->fgSets[0],
+               (p->fgLumaP[0].w + 15) / 16, (p->fgLumaP[0].h + 15) / 16);
+    fgMemBarrier(p->fgCmd);
+    fgDispatch(p, p->fgCmd, 0, p->fgSets[1],
+               (p->fgLumaC[0].w + 15) / 16, (p->fgLumaC[0].h + 15) / 16);
+    fgMemBarrier(p->fgCmd);
+    for(int lvl = 0; lvl < 3; lvl++) {
+        fgDispatch(p, p->fgCmd, 1, p->fgSets[2 + lvl],
+                   (p->fgLumaP[lvl + 1].w + 15) / 16, (p->fgLumaP[lvl + 1].h + 15) / 16);
+        fgMemBarrier(p->fgCmd);
+        fgDispatch(p, p->fgCmd, 1, p->fgSets[5 + lvl],
+                   (p->fgLumaC[lvl + 1].w + 15) / 16, (p->fgLumaC[lvl + 1].h + 15) / 16);
+        fgMemBarrier(p->fgCmd);
+    }
+
+    // 3. Global-motion reduce (single warm-started iteration; CPU solves after this submit).
+    if(gmOn) {
+        float gm[16] = {};
+        for(int i = 0; i < 6; i++) gm[i] = p->fgGm[i];
+        memcpy(p->fgUboMap + 96, gm, sizeof(gm));
+        fgDispatch(p, p->fgCmd, 2, p->fgSets[8], 8, 1);
+    }
+    fgSubmitWait(p);
+
+    if(gmOn) fgSolveGm(p, 200.0f);
+    else for(int i = 0; i < 6; i++) p->fgGm[i] = 0.0f;
+
+    // 4. Stabilise curr, solve flow coarse->fine, expand + GM add-back, synthesize.
+    vkResetCommandBuffer(p->fgCmd, 0);
+    vkBeginCommandBuffer(p->fgCmd, &bi);
+    if(gmOn) {
+        float gm[16] = {};
+        for(int i = 0; i < 6; i++) gm[i] = p->fgGm[i];
+        memcpy(p->fgUboMap + 96, gm, sizeof(gm));
+        fgDispatch(p, p->fgCmd, 3, p->fgSets[9], (p->fgCStab[1].w + 15) / 16, (p->fgCStab[1].h + 15) / 16);
+        fgMemBarrier(p->fgCmd);
+        fgDispatch(p, p->fgCmd, 3, p->fgSets[10], (p->fgCStab[0].w + 15) / 16, (p->fgCStab[0].h + 15) / 16);
+        fgMemBarrier(p->fgCmd);
+    }
+    fgDispatch(p, p->fgCmd, 4, p->fgSets[11], (p->fgFlowLv[0].w + 15) / 16, (p->fgFlowLv[0].h + 15) / 16);
+    fgMemBarrier(p->fgCmd);
+    fgDispatch(p, p->fgCmd, 4, p->fgSets[12], (p->fgFlowLv[1].w + 15) / 16, (p->fgFlowLv[1].h + 15) / 16);
+    fgMemBarrier(p->fgCmd);
+    fgDispatch(p, p->fgCmd, 5, p->fgSets[13],
+               (p->fgFwd.w + 15) / 16, (p->fgFwd.h + 15) / 16);
+    fgMemBarrier(p->fgCmd);
+    // SynthU: flowScale, alpha, beta, lambda, epsilon, photoScale, 2 pads, hudRect(disabled).
+    {
+        float fs = (float)propInt("debug.pv.fgfs", 100) / 100.0f;
+        float su[12] = { fs, alpha, 6.0f, 0.35f, 0.05f, 1.0f, 0.f, 0.f, 1e6f, 0.f, -1.f, 0.f };
+        memcpy(p->fgUboMap + 48, su, sizeof(su));
+    }
+    fgDispatch(p, p->fgCmd, 6, p->fgSets[14],
+               (p->fgOut.w + 15) / 16, (p->fgOut.h + 15) / 16);
+    fgSubmitWait(p);
+
+    // Edge-triggered dump (debug.pv.fgdump): each NEW prop value dumps the CURRENT pair, so
+    // dumps can be taken mid-motion from adb while the stream keeps running.
+    int fgToken = propInt("debug.pv.fgdump", 0);
+    if(fgToken != 0 && fgToken != p->fgDumpToken) {
+        p->fgDumpToken = fgToken;
+        if(!p->fgDumpMap) {
+            VkBufferCreateInfo bci{};
+            bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+            bci.size = 1 << 20;
+            bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            if(vkCreateBuffer(p->device, &bci, nullptr, &p->fgDumpBuf) == VK_SUCCESS) {
+                VkMemoryRequirements mr{};
+                vkGetBufferMemoryRequirements(p->device, p->fgDumpBuf, &mr);
+                uint32_t type = memType(p->phys, mr.memoryTypeBits,
+                                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                VkMemoryAllocateInfo mai{};
+                mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                mai.allocationSize = mr.size;
+                mai.memoryTypeIndex = type;
+                if(type != UINT32_MAX && vkAllocateMemory(p->device, &mai, nullptr, &p->fgDumpMem) == VK_SUCCESS &&
+                   vkBindBufferMemory(p->device, p->fgDumpBuf, p->fgDumpMem, 0) == VK_SUCCESS)
+                    vkMapMemory(p->device, p->fgDumpMem, 0, VK_WHOLE_SIZE, 0, (void**)&p->fgDumpMap);
+            }
+        }
+        if(p->fgDumpMap) {
+            const uint32_t lw = p->fgLumaC[3].w, lh = p->fgLumaC[3].h;
+            const uint32_t fw = p->fgFlowLv[0].w, fh = p->fgFlowLv[0].h;
+            const size_t lumaBytes = (size_t)lw * lh * 4;
+            const size_t flowBytes = (size_t)fw * fh * 8;
+            const size_t patchOff = (lumaBytes + flowBytes + 255) & ~(size_t)255;
+            vkResetCommandBuffer(p->fgCmd, 0);
+            vkBeginCommandBuffer(p->fgCmd, &bi);
+            VkBufferImageCopy c{};
+            c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            c.imageExtent = { lw, lh, 1 };
+            c.bufferRowLength = lw;
+            c.bufferImageHeight = lh;
+            vkCmdCopyImageToBuffer(p->fgCmd, p->fgLumaC[3].image, VK_IMAGE_LAYOUT_GENERAL, p->fgDumpBuf, 1, &c);
+            c.imageExtent = { fw, fh, 1 };
+            c.bufferOffset = lumaBytes;
+            c.bufferRowLength = fw;
+            c.bufferImageHeight = fh;
+            vkCmdCopyImageToBuffer(p->fgCmd, p->fgFlowLv[0].image, VK_IMAGE_LAYOUT_GENERAL, p->fgDumpBuf, 1, &c);
+            struct Src { Presenter::FgImage* img; size_t off; };
+            Src srcs[3] = {
+                { &p->fgColor[curr], patchOff },
+                { &p->fgColor[prevSlot], patchOff + 16384 },
+                { &p->fgOut, patchOff + 32768 },
+            };
+            for(auto& s : srcs) {
+                c.imageExtent = { 64, 64, 1 };
+                c.imageOffset = { (int32_t)(s.img->w / 2 - 32), (int32_t)(s.img->h / 2 - 32), 0 };
+                c.bufferOffset = s.off;
+                c.bufferRowLength = 64;
+                c.bufferImageHeight = 64;
+                vkCmdCopyImageToBuffer(p->fgCmd, s.img->image, VK_IMAGE_LAYOUT_GENERAL, p->fgDumpBuf, 1, &c);
+            }
+            fgSubmitWait(p);
+
+            const float* luma = (const float*)p->fgDumpMap;
+            double lumaSum = 0;
+            for(uint32_t i = 0; i < lw * lh; i++) lumaSum += fabsf(luma[i]);
+            lumaSum /= (double)lw * lh;
+            const uint16_t* fl = (const uint16_t*)(p->fgDumpMap + lumaBytes);
+            double fx = 0, fy = 0;
+            for(uint32_t i = 0; i < fw * fh; i++) {
+                fx += fabsf(halfToFloat(fl[i * 4 + 0]));
+                fy += fabsf(halfToFloat(fl[i * 4 + 1]));
+            }
+            fx /= (double)fw * fh;
+            fy /= (double)fw * fh;
+            const uint8_t* pc = p->fgDumpMap + patchOff;
+            const uint8_t* pp = p->fgDumpMap + patchOff + 16384;
+            const uint8_t* po = p->fgDumpMap + patchOff + 32768;
+            uint32_t sad_oc = 0, sad_op = 0, sad_cp = 0;
+            for(int i = 0; i < 64 * 64 * 4; i += 4) {
+                for(int ch = 0; ch < 3; ch++) {
+                    int dc = pc[i + ch] - po[i + ch], dp = pp[i + ch] - po[i + ch], cp = pc[i + ch] - pp[i + ch];
+                    sad_oc += (uint32_t)(dc < 0 ? -dc : dc);
+                    sad_op += (uint32_t)(dp < 0 ? -dp : dp);
+                    sad_cp += (uint32_t)(cp < 0 ? -cp : cp);
+                }
+            }
+            PV_LOGI("fgdump: tok=%d pair=%llu currFB=%d ringSlot=%d prevRingSlot=%d dt=%llums "
+                    "luma=%.4f flow=(%.3f,%.3f)px sad_oc=%u sad_op=%u sad_cp=%u",
+                    fgToken, (unsigned long long)seq, curr, ringSlot, p->fgPrevRingSlot,
+                    p->fgPrevPairNs ? (unsigned long long)((pvNowNs() - p->fgPrevPairNs) / 1000000ull) : 0ull,
+                    lumaSum, fx, fy, sad_oc, sad_op, sad_cp);
+            p->fgPrevRingSlot = ringSlot;
+            p->fgPrevPairNs = pvNowNs();
+        }
+    }
+
+    // GPU completion of the synth is fence-confirmed: safe for the present loop to blit fgOut.
+    p->fgOutReady.store(seq, std::memory_order_release);
+}
+
+// Worker: consumes the newest pending pair (stale ones are skipped — the chain always runs on
+// adjacent consumed frames, so a skipped decode costs one synth opportunity, nothing more).
+void fgThreadFunc(Presenter* p)
+{
+    uint64_t consumed = 0;    // pairs this thread has taken (drives fgColor triple-buffer roles)
+    while(true) {
+        Presenter::FgPair pair{};
+        {
+            std::unique_lock<std::mutex> lk(p->fgMtx);
+            p->fgCv.wait(lk, [p] { return p->fgQuit || p->fgWake; });
+            if(p->fgQuit) return;
+            pair = p->fgPending;
+            p->fgWake = false;
+        }
+        if(p->fgBroken || !p->fgReady) continue;
+        consumed++;
+        p->fgThreadPairs++;
+        if(p->fgThreadPairs < 3)
+            PV_LOGI("fg pair: seq=%llu slot=%d model=%d range=%d",
+                    (unsigned long long)pair.seq, pair.ringSlot, pair.model, pair.range);
+        fgRunPair(p, consumed, pair.ringSlot, pair.model, pair.range);
     }
 }
 
@@ -1206,6 +2346,13 @@ void renderLoop(Presenter* p)
     bool recreatePending = false;
     uint64_t lastPresentNs = 0;
     const uint64_t frameNs = (uint64_t)(1e9 / TARGET_HZ);
+    int fgLastSlot = -2;      // yuvNewest seen by the previous iteration (new-frame detection)
+    uint64_t rateMarkNs = 0;
+    uint64_t ratePrevPresented = 0, ratePrevSynth = 0, ratePrevDecode = 0;
+    // HUD 1-second window counters.
+    uint64_t hudMarkNs = 0;
+    int hudR = 0, hudS = 0, hudD = 0;
+    double hudGpuAcc = 0.0;
 
     while(p->running.load(std::memory_order_relaxed)) {
         if(recreatePending) {
@@ -1215,18 +2362,34 @@ void renderLoop(Presenter* p)
             if(createSwapchain(p) != 0) break;
             continue;
         }
-        // Wait until there is something to present.
-        if(!p->dirty.exchange(false)) {
+        int fgMode = propInt("debug.pv.fg", 0);
+        // Frame generation fills the swapchain slots BETWEEN decodes, so the loop must wake on
+        // the 60 Hz clock, not only on new frames. Everything else stays decode-driven.
+        const bool fgActive = fgMode != 0 && p->srcMode != 0 && p->fgOutReady.load() > 0;
+        uint64_t nowNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if(fgActive && lastPresentNs && nowNs - lastPresentNs < frameNs - 200000) {
             std::this_thread::sleep_for(std::chrono::microseconds(500));
             continue;
         }
+        // Wait until there is something to present.
+        if(!p->dirty.exchange(false)) {
+            if(!fgActive) {
+                std::this_thread::sleep_for(std::chrono::microseconds(500));
+                continue;
+            }
+            // fgActive: fall through — the synthetic frame is due even without a decode.
+        }
 
+        bool haveNew = false;
         ImportedFrame* fCur = nullptr;
         ImportedFrame* fPrev = nullptr;
         if(p->srcMode != 0) {
             // Decoder buffer-source: newest/previous are ring indices.
             std::lock_guard<std::mutex> lk(p->pubMutex);
             if(p->yuvNewest < 0) continue;
+            haveNew = p->yuvNewest != fgLastSlot;
+            fgLastSlot = p->yuvNewest;
             fCur = &p->yuvRing[p->yuvNewest];
             fPrev = &p->yuvRing[p->yuvPrev >= 0 ? p->yuvPrev : p->yuvNewest];
         } else {
@@ -1245,7 +2408,7 @@ void renderLoop(Presenter* p)
         }
 
         // Pace: if a second present is due within this interval, present the blend now.
-        uint64_t nowNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        uint64_t now2Ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         bool blend = p->blendNext.exchange(false);
 
@@ -1298,6 +2461,58 @@ void renderLoop(Presenter* p)
                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
         fCur->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
+        // Stage-2 frame generation: hand the new pair to the worker thread. The chain (offscreen
+        // copy, luma, flow, synth) never blocks the present path; a synthetic frame becomes
+        // presentable only after the worker fence-confirmed its GPU completion (fgOutReady).
+        const uint64_t fgOutSeq = p->fgOutReady.load(std::memory_order_acquire);
+        // debug.pv.fgonly: present NOTHING but synthesized frames while a fresh one exists.
+        // The discriminating test for "is the flow chain alive": with the camera panning,
+        // continuing smooth motion = real warps; a frozen slideshow = zero-flow copies.
+        const bool fgOnly = propInt("debug.pv.fgonly", 0) != 0;
+        const bool synthPresent = fgMode != 0 && p->fgReady && (fgOnly || !haveNew)
+                                 && fgOutSeq > p->fgLastShown;
+        if(fgMode != 0 && haveNew && p->srcMode != 0 && !p->fgBroken && p->vidW) {
+            if(!p->fgReady && fgInit(p, p->vidW, p->vidH) != 0) {
+                PV_LOGE("fgInit failed; frame generation disabled");
+                p->fgBroken = 1;
+            }
+            if(p->fgReady) {
+                int model = propInt("debug.pv.model", 2);
+                int range = propInt("debug.pv.range", 0) != 0 ? 1 : 0;
+                // The ring slot this frame lives in: yuvNewest captured under the pubMutex
+                // above == the slot the worker must copy from.
+                int ringSlot = -1;
+                {
+                    std::lock_guard<std::mutex> lk(p->pubMutex);
+                    ringSlot = p->yuvNewest;
+                }
+                if(ringSlot >= 0) {
+                    std::lock_guard<std::mutex> lk(p->fgMtx);
+                    p->fgPending.seq = ++p->fgSeq;
+                    p->fgPending.ringSlot = ringSlot;
+                    p->fgPending.model = model;
+                    p->fgPending.range = range;
+                    p->fgWake = true;
+                    p->fgCv.notify_one();
+                }
+            }
+        }
+        if(synthPresent) {
+            // fgOut was written by the FG compute submit; make it visible to this blit.
+            VkImageMemoryBarrier fgb{};
+            fgb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            fgb.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            fgb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            fgb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            fgb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            fgb.image = p->fgOut.image;
+            fgb.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            fgb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            fgb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(p->cmds[slot], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &fgb);
+        }
+
         VkClearValue clear{};
         clear.color = {{ 0.f, 0.f, 0.f, 1.f }};
         VkRenderPassBeginInfo rbi{};
@@ -1316,9 +2531,21 @@ void renderLoop(Presenter* p)
         int rot = propInt("debug.pv.rotation", p->rotation);
         int fy = propInt("debug.pv.flipy", p->flipY);
         int m = propInt("debug.pv.mode", blend ? 1 : 0);
+        const bool viaPlanes = fCur->planes && propInt("debug.pv.planes", 1) != 0;
+        if(synthPresent) {
+            // Synthetic slot: blit the FG output (already RGBA) with the plain blit pipeline.
+            // fgOut is stored bottom-up (the offscreen copy pipeline carries pv_blit.vert's
+            // implicit 1-y flip), i.e. vertically mirrored relative to the ring NV12 the flipY
+            // knob compensates for — so the synth present needs the OPPOSITE flipY.
+            vkCmdBindPipeline(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS, p->blit);
+            vkCmdBindDescriptorSets(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    p->pipeLayout, 0, 1, &p->fgPresentDesc, 0, nullptr);
+            int pcvals[3] = { 0, rot, fy ? 0 : 1 };
+            vkCmdPushConstants(p->cmds[slot], p->pipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(pcvals), pcvals);
+        } else
         // Manual YUV path wins for concrete 2-plane imports unless switched off at runtime:
         //   adb shell setprop debug.pv.planes 0    (use the driver's YCbCr sampler instead)
-        const bool viaPlanes = fCur->planes && propInt("debug.pv.planes", 1) != 0;
         if(viaPlanes) {
             // Refresh the previous-frame plane bindings only when the previous AHB changed.
             if(fPrev->planes && fCur->descPrevKey != (const void*)fPrev) {
@@ -1358,6 +2585,34 @@ void renderLoop(Presenter* p)
                                0, sizeof(pcvals), pcvals);
         }
         vkCmdDraw(p->cmds[slot], 3, 1, 0, 0);
+
+        // Present-cadence HUD: per-second text update + draw, top-left over the video.
+        if(p->hudPipe && p->hudMap) {
+            hudR += haveNew ? 1 : 0;
+            hudS += synthPresent ? 1 : 0;
+            hudD += (haveNew || synthPresent) ? 0 : 1;
+            hudGpuAcc += p->lastGpuUs.load();
+            if(lastPresentNs - hudMarkNs >= 1000000000ull) {
+                double secs = hudMarkNs ? (double)(lastPresentNs - hudMarkNs) / 1e9 : 1.0;
+                int n = hudR + hudS + hudD;
+                double msAvg = n ? hudGpuAcc / 1000.0 / n : 0.0;
+                char txt[33];
+                snprintf(txt, sizeof(txt), "R%2d S%2d D%2d G%d.%d",
+                         (int)(hudR / secs), (int)(hudS / secs), (int)(hudD / secs),
+                         (int)msAvg, (int)(msAvg * 10.0) % 10);
+                uint32_t packed[8] = {};
+                for(int i = 0; i < 32 && txt[i]; i++)
+                    packed[i >> 2] |= (uint32_t)(uint8_t)txt[i] << ((i & 3) * 8);
+                memcpy(p->hudMap, packed, sizeof(packed));
+                hudMarkNs = lastPresentNs;
+                hudR = hudS = hudD = 0;
+                hudGpuAcc = 0.0;
+            }
+            vkCmdBindPipeline(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS, p->hudPipe);
+            vkCmdBindDescriptorSets(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    p->hudPipeLayout, 0, 1, &p->hudSet, 0, nullptr);
+            vkCmdDraw(p->cmds[slot], 3, 1, 0, 0);
+        }
         vkCmdEndRenderPass(p->cmds[slot]);
 
         if(p->queryPool && p->haveTimestamps) {
@@ -1377,6 +2632,8 @@ void renderLoop(Presenter* p)
         si.pCommandBuffers = &p->cmds[slot];
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &p->semRender[slot];
+        // Submit + present under one lock: the FG worker shares this queue.
+        std::lock_guard<std::mutex> qLK(p->queueMtx);
         VkResult sr = vkQueueSubmit(p->queue, 1, &si, p->fence[slot]);
         if(sr != VK_SUCCESS) {
             PV_LOGW("vkQueueSubmit: %s", vkstr(sr));
@@ -1413,7 +2670,26 @@ void renderLoop(Presenter* p)
 
         p->nPresented++;
         if(blend) p->nBlend++;
-        lastPresentNs = nowNs;
+        if(synthPresent) {
+            p->nSynth++;
+            p->fgLastShown = fgOutSeq;
+        }
+        // Fresh timestamp: FG generation may have taken several milliseconds.
+        lastPresentNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        // Rate report every 5 s: the ground truth for "is it really 60".
+        if(lastPresentNs - rateMarkNs > 5000000000ull) {
+            double dt = (double)(lastPresentNs - rateMarkNs) / 1e9;
+            uint64_t pr = p->nPresented.load(), sy = p->nSynth.load(), de = p->nDecode.load();
+            PV_LOGI("rate: present=%.1f/s (synth %.1f/s) decode=%.1f/s",
+                    (double)(pr - ratePrevPresented) / dt,
+                    (double)(sy - ratePrevSynth) / dt,
+                    (double)(de - ratePrevDecode) / dt);
+            rateMarkNs = lastPresentNs;
+            ratePrevPresented = pr;
+            ratePrevSynth = sy;
+            ratePrevDecode = de;
+        }
         p->frameIdx++;
     }
 }
@@ -1601,9 +2877,20 @@ Java_com_metallic_chiaki_stream_VkPresenter_nativeDestroy(JNIEnv*, jobject, jlon
     if(p->newest) AHardwareBuffer_release(p->newest);
     if(p->previous) AHardwareBuffer_release(p->previous);
 
+    fgDestroy(p);   // Stage-2 resources (teardown only, never in the loop)
+
     if(p->queryPool) vkDestroyQueryPool(p->device, p->queryPool, nullptr);
     if(p->blit) vkDestroyPipeline(p->device, p->blit, nullptr);
     if(p->blitPlanes) vkDestroyPipeline(p->device, p->blitPlanes, nullptr);
+    if(p->hudPipe) vkDestroyPipeline(p->device, p->hudPipe, nullptr);
+    if(p->hudPipeLayout) vkDestroyPipelineLayout(p->device, p->hudPipeLayout, nullptr);
+    if(p->hudPool) vkDestroyDescriptorPool(p->device, p->hudPool, nullptr);
+    if(p->hudSetLayout) vkDestroyDescriptorSetLayout(p->device, p->hudSetLayout, nullptr);
+    if(p->hudBuf) vkDestroyBuffer(p->device, p->hudBuf, nullptr);
+    if(p->hudMem) {
+        if(p->hudMap) vkUnmapMemory(p->device, p->hudMem);
+        vkFreeMemory(p->device, p->hudMem, nullptr);
+    }
     if(p->pipeLayout) vkDestroyPipelineLayout(p->device, p->pipeLayout, nullptr);
     if(p->pipeLayoutPlanes) vkDestroyPipelineLayout(p->device, p->pipeLayoutPlanes, nullptr);
     if(p->descPool) vkDestroyDescriptorPool(p->device, p->descPool, nullptr);
