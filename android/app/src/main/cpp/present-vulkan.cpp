@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <algorithm>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -479,13 +480,24 @@ int createSwapchain(Presenter* p)
     uint32_t imgCount = caps.minImageCount + 1;
     if(caps.maxImageCount && imgCount > caps.maxImageCount) imgCount = caps.maxImageCount;
 
-    // MAILBOX = lowest latency (no vsync queueing). Fall back to FIFO.
+    // FIFO, always. MAILBOX was chosen for latency, but it made presentation a race between the
+    // loop's SOFTWARE 16.67 ms clock and the panel's hardware vblank clock: whenever the two
+    // disagree (a 59.94 Hz panel vs a 60.00 Hz clock, or scheduling jitter), the compositor
+    // silently drops or repeats a frame and the eye reads a periodic pulse as "still 30 fps"
+    // even while the present-rate log says a perfect 60. FIFO makes the display itself pace the
+    // loop: the image queue blocks acquire, locking every presented frame to exactly one vblank.
+    // The loop's software grid gate still prevents running more than one slot ahead, so FIFO's
+    // queue stays 0-1 deep and costs at most one vblank when the clocks beat.
+    // Overridable for A/B: adb shell setprop debug.pv.pm 1   (1 = MAILBOX, 0/unset = FIFO)
     uint32_t pmn = 0;
     vkGetPhysicalDeviceSurfacePresentModesKHR(p->phys, p->surface, &pmn, nullptr);
     std::vector<VkPresentModeKHR> pms(pmn);
     vkGetPhysicalDeviceSurfacePresentModesKHR(p->phys, p->surface, &pmn, pms.data());
     VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
-    for(auto m : pms) if(m == VK_PRESENT_MODE_MAILBOX_KHR) mode = m;
+    if(propInt("debug.pv.pm", 0) != 0)
+        for(auto m : pms) if(m == VK_PRESENT_MODE_MAILBOX_KHR) mode = m;
+    if(std::find(pms.begin(), pms.end(), mode) == pms.end())
+        mode = VK_PRESENT_MODE_FIFO_KHR;
 
     VkSwapchainCreateInfoKHR sci{};
     sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
@@ -2248,7 +2260,9 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range)
         if(!p->fgDumpMap) {
             VkBufferCreateInfo bci{};
             bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-            bci.size = 1 << 20;
+            // 2 MiB: the 4x4 patch grid needs ~1.18 MiB at 1080p (luma+flow+48 patches),
+            // which overflowed the original 1 MiB buffer.
+            bci.size = 1 << 21;
             bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
             if(vkCreateBuffer(p->device, &bci, nullptr, &p->fgDumpBuf) == VK_SUCCESS) {
                 VkMemoryRequirements mr{};
@@ -2284,18 +2298,31 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range)
             c.bufferImageHeight = fh;
             vkCmdCopyImageToBuffer(p->fgCmd, p->fgFlowLv[0].image, VK_IMAGE_LAYOUT_GENERAL, p->fgDumpBuf, 1, &c);
             struct Src { Presenter::FgImage* img; size_t off; };
-            Src srcs[3] = {
-                { &p->fgColor[curr], patchOff },
-                { &p->fgColor[prevSlot], patchOff + 16384 },
-                { &p->fgOut, patchOff + 32768 },
-            };
-            for(auto& s : srcs) {
-                c.imageExtent = { 64, 64, 1 };
-                c.imageOffset = { (int32_t)(s.img->w / 2 - 32), (int32_t)(s.img->h / 2 - 32), 0 };
-                c.bufferOffset = s.off;
-                c.bufferRowLength = 64;
-                c.bufferImageHeight = 64;
-                vkCmdCopyImageToBuffer(p->fgCmd, s.img->image, VK_IMAGE_LAYOUT_GENERAL, p->fgDumpBuf, 1, &c);
+            // 4x4 grid of 64x64 patches per image: the centre patch alone can look healthy while
+            // edges or HUD-masked regions fail to warp. 48 patches * 16384 B fits the 1 MiB buffer.
+            Src srcs[48];
+            int nSrc = 0;
+            for(int gy = 0; gy < 4; gy++) {
+                for(int gx = 0; gx < 4; gx++) {
+                    const int cell = gy * 4 + gx;
+                    const size_t base = patchOff + (size_t)cell * 16384 * 3;
+                    Src tri[3] = {
+                        { &p->fgColor[curr], base },
+                        { &p->fgColor[prevSlot], base + 16384 },
+                        { &p->fgOut, base + 32768 },
+                    };
+                    for(auto& s : tri) {
+                        c.imageExtent = { 64, 64, 1 };
+                        c.imageOffset = { (int32_t)(s.img->w * (2 * gx + 1) / 8 - 32),
+                                          (int32_t)(s.img->h * (2 * gy + 1) / 8 - 32), 0 };
+                        c.bufferOffset = s.off;
+                        c.bufferRowLength = 64;
+                        c.bufferImageHeight = 64;
+                        vkCmdCopyImageToBuffer(p->fgCmd, s.img->image, VK_IMAGE_LAYOUT_GENERAL,
+                                               p->fgDumpBuf, 1, &c);
+                        srcs[nSrc++] = { s.img, s.off };
+                    }
+                }
             }
             fgSubmitWait(p);
 
@@ -2311,23 +2338,36 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range)
             }
             fx /= (double)fw * fh;
             fy /= (double)fw * fh;
-            const uint8_t* pc = p->fgDumpMap + patchOff;
-            const uint8_t* pp = p->fgDumpMap + patchOff + 16384;
-            const uint8_t* po = p->fgDumpMap + patchOff + 32768;
+            // Per-cell SADs over the 4x4 grid. The old centre-patch metric can look healthy while
+            // edges or masked regions fail to warp; the oc/cp ratio per cell (alpha 1.5 ideal:
+            // ~0.5 everywhere) exposes any region that is not displacing.
             uint32_t sad_oc = 0, sad_op = 0, sad_cp = 0;
-            for(int i = 0; i < 64 * 64 * 4; i += 4) {
-                for(int ch = 0; ch < 3; ch++) {
-                    int dc = pc[i + ch] - po[i + ch], dp = pp[i + ch] - po[i + ch], cp = pc[i + ch] - pp[i + ch];
-                    sad_oc += (uint32_t)(dc < 0 ? -dc : dc);
-                    sad_op += (uint32_t)(dp < 0 ? -dp : dp);
-                    sad_cp += (uint32_t)(cp < 0 ? -cp : cp);
+            char grid[192];
+            int go = 0;
+            for(int cell = 0; cell < 16; cell++) {
+                const uint8_t* pc = p->fgDumpMap + patchOff + (size_t)cell * 16384 * 3;
+                const uint8_t* pp = pc + 16384;
+                const uint8_t* po = pp + 16384;
+                uint32_t soc = 0, sop = 0, scp = 0;
+                for(int i = 0; i < 64 * 64 * 4; i += 4) {
+                    for(int ch = 0; ch < 3; ch++) {
+                        int dc = pc[i + ch] - po[i + ch], dp = pp[i + ch] - po[i + ch], cp = pc[i + ch] - pp[i + ch];
+                        soc += (uint32_t)(dc < 0 ? -dc : dc);
+                        sop += (uint32_t)(dp < 0 ? -dp : dp);
+                        scp += (uint32_t)(cp < 0 ? -cp : cp);
+                    }
                 }
+                sad_oc += soc; sad_op += sop; sad_cp += scp;
+                const double r = scp ? (double)soc / (double)scp : -1.0;
+                go += snprintf(grid + go, sizeof(grid) - go, "%.2f ", r);
             }
+            grid[go > 0 ? go - 1 : 0] = 0;
             PV_LOGI("fgdump: tok=%d pair=%llu currFB=%d ringSlot=%d prevRingSlot=%d dt=%llums "
                     "luma=%.4f flow=(%.3f,%.3f)px sad_oc=%u sad_op=%u sad_cp=%u",
                     fgToken, (unsigned long long)seq, curr, ringSlot, p->fgPrevRingSlot,
                     p->fgPrevPairNs ? (unsigned long long)((pvNowNs() - p->fgPrevPairNs) / 1000000ull) : 0ull,
                     lumaSum, fx, fy, sad_oc, sad_op, sad_cp);
+            PV_LOGI("fggrid oc/cp (4x4, L->R T->B): %s", grid);
             p->fgPrevRingSlot = ringSlot;
             p->fgPrevPairNs = pvNowNs();
         }
