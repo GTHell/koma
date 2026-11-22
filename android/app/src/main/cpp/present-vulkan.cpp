@@ -228,6 +228,16 @@ struct Presenter {
     std::atomic<int> tuneSharp{300};      // unsharp strength x100
     std::atomic<int> tuneChase{1};        // keep 60 Hz through console stalls
     std::atomic<int> tuneGridlock{0};     // present reals on a fixed display phase
+    // VK_GOOGLE_display_timing: lets us report when a frame ACTUALLY reached the glass,
+    // so "latency" is a measurement (submit vs actualPresentTime) rather than inference.
+    bool displayTiming = false;
+    PFN_vkGetRefreshCycleDurationGOOGLE fnGetCycle = nullptr;
+    PFN_vkGetPastPresentationTimingGOOGLE fnGetPast = nullptr;
+    uint64_t dispBaseNs = 0;              // steady-clock ns paired with the first report
+    static const int kDispRing = 64;
+    uint64_t dispSubmitNs[kDispRing] = {}; // presentID -> submit time (CLOCK_MONOTONIC)
+    double dispLatSumMs = 0.0, dispLatMaxMs = 0.0;
+    uint64_t dispLatN = 0;
     double fgLastAlpha = 1.5;             // compose alpha of the last consumed pair
     double fgLastEmaMs = 33.34;           // console-clock EMA the pair was paced against
     // Worker-side diagnostics: wall time per synth pair (submit round trips + CPU GM solve
@@ -366,6 +376,12 @@ struct Presenter {
 #include "of3_flow_spv.h"
 #include "of3_expand_spv.h"
 #include "wfg_synth_spv.h"
+
+// VK_GOOGLE_display_timing entry points, resolved from the driver when present.
+typedef VkResult (VKAPI_PTR *PFN_vkGetRefreshCycleDurationGOOGLE)(
+    VkDevice, VkSwapchainKHR, VkRefreshCycleDurationGOOGLE*);
+typedef VkResult (VKAPI_PTR *PFN_vkGetPastPresentationTimingGOOGLE)(
+    VkDevice, VkSwapchainKHR, uint32_t*, VkPastPresentationTimingGOOGLE*);
 #include "fg_sel_spv.h"
 
 namespace {
@@ -442,6 +458,15 @@ int createInstanceAndDevice(Presenter* p)
         if(ok) { enable.push_back(w); PV_LOGI("extension: %s", w); }
         else PV_LOGW("extension MISSING: %s", w);
     }
+    // Present-timing capability probe: with VK_GOOGLE_display_timing we can (a) MEASURE the
+    // real display latency instead of inferring it and (b) schedule each present to a
+    // specific vsync instead of hoping FIFO lands on the next one. Logged on every start so
+    // the decision is data, not assumption.
+    static const char* kDisplayTiming = "VK_GOOGLE_display_timing";
+    bool hasDisplayTiming = false;
+    for(auto& a : avail) if(std::strcmp(a.extensionName, kDisplayTiming) == 0) hasDisplayTiming = true;
+    PV_LOGI("display timing: VK_GOOGLE_display_timing %s", hasDisplayTiming ? "AVAILABLE" : "missing");
+    if(hasDisplayTiming) { enable.push_back(kDisplayTiming); p->displayTiming = true; }
 
     VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcrFeat{};
     ycbcrFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
@@ -463,6 +488,16 @@ int createInstanceAndDevice(Presenter* p)
     dci.enabledExtensionCount = (uint32_t)enable.size();
     dci.ppEnabledExtensionNames = enable.data();
     PV_TRY(vkCreateDevice(p->phys, &dci, nullptr, &p->device));
+    // Resolve display-timing entry points now that the device exists.
+    if(p->displayTiming) {
+        p->fnGetCycle = (PFN_vkGetRefreshCycleDurationGOOGLE)
+            vkGetDeviceProcAddr(p->device, "vkGetRefreshCycleDurationGOOGLE");
+        p->fnGetPast  = (PFN_vkGetPastPresentationTimingGOOGLE)
+            vkGetDeviceProcAddr(p->device, "vkGetPastPresentationTimingGOOGLE");
+        if(!p->fnGetCycle || !p->fnGetPast) p->displayTiming = false;
+        PV_LOGI("display timing funcs: cycle=%p past=%p", (void*)p->fnGetCycle, (void*)p->fnGetPast);
+    }
+
     vkGetDeviceQueue(p->device, p->qfam, 0, &p->queue);
 
     // 64-bit timestamps, so one query is enough.
@@ -3049,6 +3084,22 @@ void renderLoop(Presenter* p)
         pi.swapchainCount = 1;
         pi.pSwapchains = &p->swapchain;
         pi.pImageIndices = &imgIndex;
+        // Ask the compositor to report when this frame really reached the glass.
+        VkPresentTimeGOOGLE ptime{};
+        VkPresentTimesInfoGOOGLE ptinfo{};
+        if(p->displayTiming) {
+            const uint64_t pid = p->nPresented.load() + 1;
+            ptime.presentID = pid;
+            // Stamp THIS present, not the previous one: lastPresentNs is only refreshed
+            // after the submit, so using it here reported the prior frame's time and
+            // inflated the measured glass latency by one full frame.
+            p->dispSubmitNs[pid % Presenter::kDispRing] = nowNs;
+            ptime.desiredPresentTime = 0;   // 0 = ASAP; the reading is what we want
+            ptinfo.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
+            ptinfo.swapchainCount = 1;
+            ptinfo.pTimes = &ptime;
+            pi.pNext = &ptinfo;
+        }
         VkResult pr = vkQueuePresentKHR(p->queue, &pi);
         if(pr == VK_ERROR_OUT_OF_DATE_KHR) {
             recreatePending = true;
@@ -3101,6 +3152,34 @@ void renderLoop(Presenter* p)
             p->paceN = 0; p->paceBad = 0; p->paceSum = 0.0; p->paceSq = 0.0;
             p->paceMin = 1e9; p->paceMax = 0.0;
             memset(p->paceHist, 0, sizeof(p->paceHist));
+            // MEASURED display latency. The compositor reports, per presentID, the time the
+            // frame actually reached the glass. Both that timestamp and our submit stamp are
+            // CLOCK_MONOTONIC, so the difference IS the eye's latency - no inference.
+            if(p->displayTiming && p->fnGetPast) {
+                uint32_t cnt = 16;
+                VkPastPresentationTimingGOOGLE past[16]{};
+                if(p->fnGetPast(p->device, p->swapchain, &cnt, past) == VK_SUCCESS) {
+                    for(uint32_t i = 0; i < cnt && i < 16; i++) {
+                        if(!past[i].actualPresentTime || !past[i].presentID) continue;
+                        const uint32_t id = (uint32_t)past[i].presentID;
+                        const uint64_t subNs = p->dispSubmitNs[id % Presenter::kDispRing];
+                        if(subNs && past[i].actualPresentTime > subNs) {
+                            const double ms = (double)(past[i].actualPresentTime - subNs) / 1e6;
+                            if(ms < 200.0) {
+                                p->dispLatSumMs += ms;
+                                p->dispLatN++;
+                                if(ms > p->dispLatMaxMs) p->dispLatMaxMs = ms;
+                            }
+                        }
+                    }
+                }
+            }
+            if(p->dispLatN) {
+                PV_LOGI("glass latency: submit->on-screen avg=%.1fms max=%.1fms n=%llu",
+                        p->dispLatSumMs / (double)p->dispLatN, p->dispLatMaxMs,
+                        (unsigned long long)p->dispLatN);
+                p->dispLatSumMs = 0.0; p->dispLatMaxMs = 0.0; p->dispLatN = 0;
+            }
             if(p->latN) {
                 PV_LOGI("latency: decode->present avg=%.1fms max=%.1fms n=%llu (adds the "
                         "display's own <=16.7ms vblank wait)",
