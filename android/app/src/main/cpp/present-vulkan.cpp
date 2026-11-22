@@ -1626,9 +1626,9 @@ int fgInit(Presenter* p, uint32_t w, uint32_t h)
     PV_TRY(vkCreatePipelineLayout(p->device, &plci, nullptr, &p->fgPipeLayout));
 
     VkDescriptorPoolSize sizes[4]{};
-    sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;        sizes[0].descriptorCount = 2 * 15;
-    sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; sizes[1].descriptorCount = 4 * 15;
-    sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;          sizes[2].descriptorCount = 2 * 15;
+    sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;        sizes[0].descriptorCount = 2 * 16;
+    sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; sizes[1].descriptorCount = 4 * 16;
+    sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;          sizes[2].descriptorCount = 2 * 16;
     sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;        sizes[3].descriptorCount = 16;
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
