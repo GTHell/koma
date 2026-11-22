@@ -228,8 +228,8 @@ struct Presenter {
     FgImage fgColor[3];                    // triple-buffered RGBA8 copies of the real frames
     FgImage fgOut;                         // wfg_synth output (RGBA8)
     FgImage fgLumaP[4], fgLumaC[4];        // luma pyramids, levels 0..3
-    FgImage fgCStab[3];                    // global-motion-stabilised curr luma, levels 3, 2 and 1
-    FgImage fgFlowLv[3];                   // solved flow at level-3/2/1 dims (full-res px)
+    FgImage fgCStab[2];                    // global-motion-stabilised curr luma, levels 3 and 2
+    FgImage fgFlowLv[2];                   // solved flow at level-3/level-2 dims (full-res px)
     FgImage fgFlowZero;                    // flat predictor for the coarsest level
     FgImage fgFwd, fgBwd;                  // full-res flow pair for wfg_synth
     VkRenderPass fgRenderPass = VK_NULL_HANDLE;
@@ -237,7 +237,7 @@ struct Presenter {
     VkDescriptorSetLayout fgSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout fgPipeLayout = VK_NULL_HANDLE;
     VkDescriptorPool fgDescPool = VK_NULL_HANDLE;
-    VkDescriptorSet fgSets[17] = {};
+    VkDescriptorSet fgSets[15] = {};
     // fgSets indices: 0 lumaP, 1 lumaC, 2-4 downsampleP L0->1..L2->3, 5-7 downsampleC,
     // 8 reduce, 9 prewarp L3, 10 prewarp L2, 11 flow L3, 12 flow L2, 13 expand, 14 synth.
     VkPipeline fgPipes[7] = {};            // luma, downsample, reduce, prewarp, flow, expand, synth
@@ -1575,15 +1575,8 @@ int fgInit(Presenter* p, uint32_t w, uint32_t h)
         if(fgCreateImage(p, &p->fgLumaC[i], lw, lh, lumaFmt,
                          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
         if(i >= 2) {
-            // Stabilised curr luma for the levels the flow search runs on. fgCStab[0]=L2,
-            // fgCStab[1]=L3, fgCStab[2]=L1: solving down to L1 (1/2 res) cuts the full-res
-            // warp quantisation from 4 px to 2 px, which is what lets the synth's
-            // photometric gate pass real warps instead of snapping to a copy of curr.
+            // Stabilised curr luma exists only for the two levels the flow search runs on.
             if(fgCreateImage(p, &p->fgCStab[i - 2], lw, lh, lumaFmt,
-                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
-        }
-        if(i == 1) {
-            if(fgCreateImage(p, &p->fgCStab[2], lw, lh, lumaFmt,
                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
         }
         lw = (lw + 1) / 2; lh = (lh + 1) / 2;
@@ -1595,9 +1588,6 @@ int fgInit(Presenter* p, uint32_t w, uint32_t h)
                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
     uint32_t fw = lw * 2, fh = lh * 2;   // level-2 dims
     if(fgCreateImage(p, &p->fgFlowLv[1], fw, fh, flowFmt,
-                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
-    fw *= 2; fh *= 2;                     // level-1 dims
-    if(fgCreateImage(p, &p->fgFlowLv[2], fw, fh, flowFmt,
                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
     if(fgCreateImage(p, &p->fgFwd, w, h, flowFmt,
                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
@@ -1631,19 +1621,19 @@ int fgInit(Presenter* p, uint32_t w, uint32_t h)
     PV_TRY(vkCreatePipelineLayout(p->device, &plci, nullptr, &p->fgPipeLayout));
 
     VkDescriptorPoolSize sizes[4]{};
-    sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;        sizes[0].descriptorCount = 2 * 17;
-    sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; sizes[1].descriptorCount = 4 * 17;
-    sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;          sizes[2].descriptorCount = 2 * 17;
-    sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;        sizes[3].descriptorCount = 17;
+    sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;        sizes[0].descriptorCount = 2 * 15;
+    sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; sizes[1].descriptorCount = 4 * 15;
+    sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;          sizes[2].descriptorCount = 2 * 15;
+    sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;        sizes[3].descriptorCount = 15;
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 17;
+    dpci.maxSets = 15;
     dpci.poolSizeCount = 4;
     dpci.pPoolSizes = sizes;
     PV_TRY(vkCreateDescriptorPool(p->device, &dpci, nullptr, &p->fgDescPool));
 
-    VkDescriptorSetLayout layouts[17];
-    for(int i = 0; i < 17; i++) layouts[i] = p->fgSetLayout;
+    VkDescriptorSetLayout layouts[15];
+    for(int i = 0; i < 15; i++) layouts[i] = p->fgSetLayout;
     VkDescriptorSetAllocateInfo dsai{};
     dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dsai.descriptorPool = p->fgDescPool;
@@ -1775,9 +1765,6 @@ int fgInit(Presenter* p, uint32_t w, uint32_t h)
             lvl = 2;
             memcpy(p->fgUboMap + 16, &fsUnused, 4);
             memcpy(p->fgUboMap + 20, &lvl, 4);        // set 12 (L2 solve), UBO range [16,32)
-            lvl = 1;
-            memcpy(p->fgUboMap + 32, &fsUnused, 4);
-            memcpy(p->fgUboMap + 36, &lvl, 4);        // set 16 (L1 solve), UBO range [32,48)
         }
     }
     {
@@ -1850,21 +1837,9 @@ int fgInit(Presenter* p, uint32_t w, uint32_t h)
     fgWriteImg(p, p->fgSets[12], 33, p->fgCStab[0].view, false);
     fgWriteImg(p, p->fgSets[12], 34, p->fgFlowLv[0].view, false);
     fgWriteImg(p, p->fgSets[12], 48, p->fgFlowLv[1].view, true);
-    // prewarp L1 (fgSets[15]) and flow L1 (fgSets[16]): the finest solve level. The L1 pass
-    // halves full-res warp quantisation to 2 px, which is what lets wfg_synth's photometric
-    // gate accept real warps; measured against PxPlay, the two-level solve left 96.7% of
-    // displayed pairs near-identical (gate snap-to-curr) vs PxPlay's 0%.
-    fgWriteUbo(p, p->fgSets[15], 1, 96, 64);
-    fgWriteImg(p, p->fgSets[15], 32, p->fgLumaC[1].view, false);
-    fgWriteImg(p, p->fgSets[15], 48, p->fgCStab[2].view, true);
-    fgWriteUbo(p, p->fgSets[16], 0, 32, 16);
-    fgWriteImg(p, p->fgSets[16], 32, p->fgLumaP[1].view, false);
-    fgWriteImg(p, p->fgSets[16], 33, p->fgCStab[2].view, false);
-    fgWriteImg(p, p->fgSets[16], 34, p->fgFlowLv[1].view, false);
-    fgWriteImg(p, p->fgSets[16], 48, p->fgFlowLv[2].view, true);
     fgWriteUbo(p, p->fgSets[13], 0, 32, 16);
     fgWriteUbo(p, p->fgSets[13], 1, 96, 64);
-    fgWriteImg(p, p->fgSets[13], 32, p->fgFlowLv[2].view, false);
+    fgWriteImg(p, p->fgSets[13], 32, p->fgFlowLv[1].view, false);
     fgWriteImg(p, p->fgSets[13], 48, p->fgFwd.view, true);
     fgWriteImg(p, p->fgSets[13], 49, p->fgBwd.view, true);
     fgWriteUbo(p, p->fgSets[14], 0, 48, 48);
@@ -1962,9 +1937,9 @@ int fgInit(Presenter* p, uint32_t w, uint32_t h)
     for(int i = 0; i < 3; i++) toGeneral(p->fgColor[i].image);
     toGeneral(p->fgOut.image);
     for(int i = 0; i < 4; i++) { toGeneral(p->fgLumaP[i].image); toGeneral(p->fgLumaC[i].image); }
-    for(int i = 0; i < 3; i++) toGeneral(p->fgCStab[i].image);
+    for(int i = 0; i < 2; i++) toGeneral(p->fgCStab[i].image);
     toGeneral(p->fgFlowZero.image);
-    for(int i = 0; i < 3; i++) toGeneral(p->fgFlowLv[i].image);
+    for(int i = 0; i < 2; i++) toGeneral(p->fgFlowLv[i].image);
     toGeneral(p->fgFwd.image);
     toGeneral(p->fgBwd.image);
     vkCmdPipelineBarrier(p->fgCmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -2022,9 +1997,9 @@ void fgDestroy(Presenter* p)
     }
     fgDestroyImage(p, &p->fgOut);
     for(int i = 0; i < 4; i++) { fgDestroyImage(p, &p->fgLumaP[i]); fgDestroyImage(p, &p->fgLumaC[i]); }
-    for(int i = 0; i < 3; i++) fgDestroyImage(p, &p->fgCStab[i]);
+    for(int i = 0; i < 2; i++) fgDestroyImage(p, &p->fgCStab[i]);
     fgDestroyImage(p, &p->fgFlowZero);
-    for(int i = 0; i < 3; i++) fgDestroyImage(p, &p->fgFlowLv[i]);
+    for(int i = 0; i < 2; i++) fgDestroyImage(p, &p->fgFlowLv[i]);
     fgDestroyImage(p, &p->fgFwd);
     fgDestroyImage(p, &p->fgBwd);
     if(p->fgRenderPass) { vkDestroyRenderPass(p->device, p->fgRenderPass, nullptr); p->fgRenderPass = VK_NULL_HANDLE; }
@@ -2276,14 +2251,10 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range)
         fgMemBarrier(p->fgCmd);
         fgDispatch(p, p->fgCmd, 3, p->fgSets[10], (p->fgCStab[0].w + 15) / 16, (p->fgCStab[0].h + 15) / 16);
         fgMemBarrier(p->fgCmd);
-        fgDispatch(p, p->fgCmd, 3, p->fgSets[15], (p->fgCStab[2].w + 15) / 16, (p->fgCStab[2].h + 15) / 16);
-        fgMemBarrier(p->fgCmd);
     }
     fgDispatch(p, p->fgCmd, 4, p->fgSets[11], (p->fgFlowLv[0].w + 15) / 16, (p->fgFlowLv[0].h + 15) / 16);
     fgMemBarrier(p->fgCmd);
     fgDispatch(p, p->fgCmd, 4, p->fgSets[12], (p->fgFlowLv[1].w + 15) / 16, (p->fgFlowLv[1].h + 15) / 16);
-    fgMemBarrier(p->fgCmd);
-    fgDispatch(p, p->fgCmd, 4, p->fgSets[16], (p->fgFlowLv[2].w + 15) / 16, (p->fgFlowLv[2].h + 15) / 16);
     fgMemBarrier(p->fgCmd);
     fgDispatch(p, p->fgCmd, 5, p->fgSets[13],
                (p->fgFwd.w + 15) / 16, (p->fgFwd.h + 15) / 16);
