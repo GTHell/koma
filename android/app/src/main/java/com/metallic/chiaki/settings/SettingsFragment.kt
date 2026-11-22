@@ -28,6 +28,10 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 		preferences.rumbleEnabledKey -> preferences.rumbleEnabled
 		preferences.motionEnabledKey -> preferences.motionEnabled
 		preferences.buttonHapticEnabledKey -> preferences.buttonHapticEnabled
+		// These three were missing here and in putBoolean(), so their toggles flipped, dropped the
+		// write and reset on the next read: the "setting does not save" symptom.
+		preferences.debandingEnabledKey -> preferences.debandingEnabled
+		preferences.vulkanPresentKey -> preferences.vulkanPresent
 		else -> defValue
 	}
 
@@ -40,6 +44,24 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 			preferences.rumbleEnabledKey -> preferences.rumbleEnabled = value
 			preferences.motionEnabledKey -> preferences.motionEnabled = value
 			preferences.buttonHapticEnabledKey -> preferences.buttonHapticEnabled = value
+			preferences.debandingEnabledKey -> preferences.debandingEnabled = value
+			preferences.vulkanPresentKey -> preferences.vulkanPresent = value
+		}
+	}
+
+	// SeekBarPreference uses the integer accessors. This DataStore never implemented them, so the
+	// RCAS strength slider could not persist a value at all.
+	override fun getInt(key: String, defValue: Int) = when(key)
+	{
+		preferences.sharpnessIntensityKey -> (preferences.sharpnessIntensity * 100f).toInt()
+		else -> defValue
+	}
+
+	override fun putInt(key: String, value: Int)
+	{
+		when(key)
+		{
+			preferences.sharpnessIntensityKey -> preferences.sharpnessIntensity = value / 100f
 		}
 	}
 
