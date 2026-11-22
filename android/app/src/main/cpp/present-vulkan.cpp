@@ -2582,7 +2582,8 @@ void renderLoop(Presenter* p)
     bool recreatePending = false;
     uint64_t lastPresentNs = 0;
     const uint64_t frameNs = (uint64_t)(1e9 / TARGET_HZ);
-    int fgLastSlot = -2;      // yuvNewest seen by the previous iteration (new-frame detection)
+    int fgLastSlot = -2;      // yuvNewest PRESENTED at a real slot (grid-lock aware)
+    uint64_t gridSlotN = 0;   // present-slot parity: reals own the even phase
     uint64_t rateMarkNs = 0;
     uint64_t ratePrevPresented = 0, ratePrevSynth = 0, ratePrevDecode = 0;
     // Absolute 60 Hz grid the presents are anchored to (fgActive only). Zero = re-anchor on the
@@ -2652,8 +2653,24 @@ void renderLoop(Presenter* p)
             // Decoder buffer-source: newest/previous are ring indices.
             std::lock_guard<std::mutex> lk(p->pubMutex);
             if(p->yuvNewest < 0) continue;
-            haveNew = p->yuvNewest != fgLastSlot;
-            fgLastSlot = p->yuvNewest;
+            // GRID-LOCK (PxPlay's measured behaviour: 88% of reals held at an EXACT 33 ms
+            // grid, FG-ON 99% at 16 ms): reals present only on their own 33.34 ms phase of
+            // the 60 Hz clock, absorbing the console's arrival jitter (ptsD std 2-5 ms
+            // under load). On-arrival presents made the real cadence wobble 33.3+-5 ms,
+            // which reads as a constant 40-50 Hz feel even with synth filling 60. The
+            // frame a real arrived just after an even slot waits <= one slot for its
+            // phase - the same one-slot budget PxPlay spends for its dead-locked feel.
+            // debug.pv.gridlock 0 restores present-on-arrival.
+            const bool gridlock = propInt("debug.pv.gridlock", 1) != 0;
+            const bool evenSlot = ((gridSlotN & 1ull) == 0ull);
+            gridSlotN++;
+            if(!gridlock || evenSlot) {
+                haveNew = p->yuvNewest != fgLastSlot;
+                if(haveNew) fgLastSlot = p->yuvNewest;
+            }
+            // Odd phase under grid-lock: the newest frame WAITS (<= one slot); the synth
+            // or a chase frame presents now, and the chase request below extrapolates
+            // the old pair through the hold.
             fCur = &p->yuvRing[p->yuvNewest];
             fPrev = &p->yuvRing[p->yuvPrev >= 0 ? p->yuvPrev : p->yuvNewest];
             // HELD-MIDPOINT schedule (PxPlay-style, mode 2): the newest decoded frame is
