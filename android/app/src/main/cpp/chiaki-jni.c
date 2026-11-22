@@ -11,6 +11,7 @@
 #include <chiaki/regist.h>
 
 #include <string.h>
+#include <stdint.h>
 #include <linux/in.h>
 #include <linux/in6.h>
 #include <arpa/inet.h>
@@ -408,6 +409,20 @@ JNIEXPORT void JNICALL JNI_FCN(sessionSetSurface)(JNIEnv *env, jobject obj, jlon
 {
 	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
 	android_chiaki_video_decoder_set_surface(&session->video_decoder, env, surface);
+}
+
+/*
+ * Decoder buffer-source mode: frames are pushed straight from the codec's output thread into
+ * the Vulkan presenter (pv_publish_yuv in present-vulkan.cpp) without any Surface in between.
+ */
+extern void pv_publish_yuv(void *user, const uint8_t *data, size_t size,
+	int width, int height, int stride, int slice_height, int color_format);
+
+JNIEXPORT void JNICALL JNI_FCN(sessionSetVkPresenter)(JNIEnv *env, jobject obj, jlong ptr, jlong presenter_handle)
+{
+	AndroidChiakiSession *session = (AndroidChiakiSession *)ptr;
+	android_chiaki_video_decoder_set_frame_sink(&session->video_decoder, pv_publish_yuv,
+		(void *)(uintptr_t)presenter_handle);
 }
 
 JNIEXPORT void JNICALL JNI_FCN(sessionSetControllerState)(JNIEnv *env, jobject obj, jlong ptr, jobject controller_state_java)

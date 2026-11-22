@@ -47,6 +47,14 @@ class VkPresenter(private val width: Int, private val height: Int) {
 
         @JvmStatic
         private external fun nativeSupported(): Boolean
+
+        /**
+         * 0 = AHB ImageReader source (zero-copy; broken on UBWC-decoding drivers), 1 = decoder
+         * buffer-source (one CPU copy of the linear frame into a Vulkan-owned image). Matches
+         * the native debug.pv.src prop, default 1 on this device.
+         */
+        @JvmStatic
+        private external fun nativeSourceMode(): Int
     }
 
     private external fun nativeCreate(surface: Surface): Long
@@ -58,6 +66,10 @@ class VkPresenter(private val width: Int, private val height: Int) {
     private var handle: Long = 0L
     private var reader: ImageReader? = null
     private val publishing = AtomicBoolean(false)
+    private val DEBUG_ONCE = AtomicBoolean(true)
+
+    /** Native presenter handle, for the session's decoder buffer-source wiring. */
+    val rawHandle: Long get() = handle
 
     /** Measured GPU command-buffer time of the last presented frame, in microseconds. */
     val lastGpuUs: Double get() = if (handle != 0L) nativeGpuUs(handle) else 0.0
@@ -68,8 +80,9 @@ class VkPresenter(private val width: Int, private val height: Int) {
     /**
      * Build the swapchain and start the render thread on [holder]'s surface.
      *
-     * The returned Surface is what AMediaCodec must be configured with: it is the producer end of
-     * the ImageReader, so decoded frames land in a HardwareBuffer that we import into Vulkan.
+     * AHB source mode returns the ImageReader's producer Surface for the decoder to render
+     * into. Buffer-source mode returns null: the decoder then hands its linear ByteBuffer
+     * frames straight to the presenter, which copies them into Vulkan-owned NV12 images.
      */
     fun open(holder: SurfaceHolder): Surface? {
         if (!supported) {
@@ -78,9 +91,26 @@ class VkPresenter(private val width: Int, private val height: Int) {
         }
         if (handle != 0L) return reader?.surface
 
-        // 4 buffers is enough for the decoder to run ahead by one frame without stalling, while
-        // keeping the pool small so a stale frame cannot sit in the queue.
-        val ir = ImageReader.newInstance(width, height, ImageFormat.PRIVATE, 4)
+        val bufferSource = nativeSourceMode() != 0
+        var ir: ImageReader? = null
+        if (bufferSource) {
+            Log.i(TAG, "decoder buffer-source mode: linear frame copies into Vulkan-owned NV12")
+        } else {
+        // YUV_420_888, not PRIVATE.
+        //
+        // PRIVATE hands over an opaque vendor format (0x7fa30c06 = QCOM VENUS UBWC NV12), and the
+        // UBWC bytes are meaningless to every linear read: the driver's Vulkan YCbCr sampler
+        // mis-addressed the compressed chroma (smooth magenta->green hue ramp), and a concrete
+        // 2-plane import read uniform garbage instead of chroma. Kept reachable via
+        // `adb shell setprop debug.pv.src 0` for devices whose decoders emit linear buffers.
+        // USAGE_GPU_SAMPLED_IMAGE is required, not cosmetic: without it a CPU-only buffer cannot
+        // be imported as a VK_ANDROID_external_memory_android_hardware_buffer sampled image.
+        // The 5-arg overload is API 29+.
+        ir = if (Build.VERSION.SDK_INT >= 29)
+            ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 4,
+                    HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_CPU_READ_OFTEN)
+        else
+            ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 4)
         ir.setOnImageAvailableListener({ r ->
             // Runs on the supplied handler thread. Acquire, hand the hardware buffer to Vulkan,
             // close immediately: the native side takes its own reference.
@@ -99,17 +129,18 @@ class VkPresenter(private val width: Int, private val height: Int) {
                 }
             }
         }, null)
+        }
 
         val nativeHandle = nativeCreate(holder.surface)
         if (nativeHandle == 0L) {
             Log.e(TAG, "nativeCreate failed")
-            ir.close()
+            ir?.close()
             return null
         }
         handle = nativeHandle
         reader = ir
-        Log.i(TAG, "opened ${width}x${height}, producer surface ready")
-        return ir.surface
+        Log.i(TAG, "opened ${width}x${height}" + if (bufferSource) ", buffer-source" else ", producer surface ready")
+        return if (bufferSource) null else ir!!.surface
     }
 
     fun close() {

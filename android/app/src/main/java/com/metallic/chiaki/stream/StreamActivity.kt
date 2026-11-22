@@ -216,12 +216,16 @@ class StreamActivity : AppCompatActivity()
 
 			binding.surfaceView.holder.addCallback(object : android.view.SurfaceHolder.Callback {
 				override fun surfaceCreated(holder: android.view.SurfaceHolder) {
-					// open() returns the ImageReader's producer surface: that is what the decoder
-					// must render into, so decoded frames arrive as HardwareBuffers we import.
+					// open() returns the ImageReader's producer surface for the decoder to
+					// render into (AHB import path). Buffer-source mode returns null: the
+					// decoder then pushes its linear output frames straight into the presenter.
 					val producer = presenter.open(holder)
 					if(producer != null) {
 						viewModel.session.attachToSurface(producer)
-						Log.i("StreamActivity", "Vulkan present path active (zero-copy)")
+						Log.i("StreamActivity", "Vulkan present path active (zero-copy AHB)")
+					} else if(presenter.rawHandle != 0L) {
+						viewModel.session.attachToVkPresenter(presenter.rawHandle)
+						Log.i("StreamActivity", "Vulkan present path active (buffer-source)")
 					} else {
 						Log.e("StreamActivity", "VkPresenter.open failed; falling back")
 					}

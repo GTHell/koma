@@ -125,6 +125,17 @@ class StreamSession(val connectInfo: ConnectInfo, val logManager: LogManager, va
 		session?.setSurface(surface)
 	}
 
+	/**
+	 * Vulkan presenter buffer-source mode: the decoder produces no Surface at all; frames are
+	 * pushed from the codec's output thread straight into the presenter via JNI handle.
+	 */
+	fun attachToVkPresenter(presenterHandle: Long)
+	{
+		this.surfaceTexture = null
+		this.surface = null
+		session?.setVkPresenter(presenterHandle)
+	}
+
 	/** Detach whatever surface is currently attached and hand a null surface to the session. */
 	fun detachSurface()
 	{

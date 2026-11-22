@@ -116,5 +116,24 @@ add_custom_command(
         VERBATIM)
 
 add_custom_target(present_shaders DEPENDS "${PRESENT_VERT_HDR}" "${PRESENT_FRAG_HDR}")
+
+# Manual plane-view blit: same stages but 4 bindings (curr/prev x Y/UV) and a hand-written
+# BT.709/601 narrow/full conversion, for when the driver's sampler conversion misbehaves.
+set(PRESENT_FRAG_PLANES_SPV "${SHADER_GEN_DIR}/pv_blit_planes_frag.spv")
+set(PRESENT_FRAG_PLANES_HDR "${SHADER_GEN_DIR}/pv_frag_planes.h")
+add_custom_command(
+        OUTPUT "${PRESENT_FRAG_PLANES_HDR}"
+        COMMAND "${GLSLANG_VALIDATOR}" --target-env vulkan1.1 -S frag
+                -o "${PRESENT_FRAG_PLANES_SPV}" "${SHADER_SRC_DIR}/pv_blit_planes.frag"
+        COMMAND "${CMAKE_COMMAND}"
+                "-DSPV=${PRESENT_FRAG_PLANES_SPV}" "-DHDR=${PRESENT_FRAG_PLANES_HDR}"
+                "-DNAME=pv_blit_planes_frag"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/spv_to_header.cmake"
+        DEPENDS "${SHADER_SRC_DIR}/pv_blit_planes.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/spv_to_header.cmake"
+        COMMENT "Compiling present planes blit shader -> SPIR-V (vulkan1.1)"
+        VERBATIM)
+add_custom_target(present_planes_shaders DEPENDS "${PRESENT_FRAG_PLANES_HDR}")
 add_dependencies(chiaki-jni present_shaders)
+add_dependencies(chiaki-jni present_planes_shaders)
 add_dependencies(chiaki-jni framegen_shaders)
