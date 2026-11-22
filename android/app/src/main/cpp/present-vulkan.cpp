@@ -204,6 +204,14 @@ struct Presenter {
     bool fgReady = false;
     std::atomic<uint64_t> fgOutReady{0};  // seq of the newest CPU-confirmed synthetic frame
     uint64_t fgLastShown = 0;             // render-loop side: last presented synth seq
+    // Worker-side diagnostics: wall time per synth pair (submit round trips + CPU GM solve
+    // included), how many missed the 16.7 ms present slot, and the CPU GM solve cost.
+    std::atomic<uint64_t> fgWN{0};
+    std::atomic<uint64_t> fgWLatNs{0};
+    std::atomic<uint64_t> fgWMaxNs{0};
+    std::atomic<uint64_t> fgWLate{0};
+    std::atomic<uint64_t> fgGmNs{0};
+    std::atomic<uint64_t> fgGmN{0};
     int fgPairsDone = 0;
 
     // FG resources (see fgInit).
@@ -2079,6 +2087,7 @@ void fgSubmitWait(Presenter* p)
 // fgOutSeq was bumped, which happens only once this thread's fence confirmed GPU completion.
 void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range)
 {
+    const uint64_t wT0Ns = pvNowNs();
     const int curr = (int)(seq % 3);
     const int prevSlot = (int)((seq + 2) % 3);   // (seq - 1) mod 3
     const bool havePrev = seq > 1;
@@ -2167,7 +2176,12 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range)
     }
     fgSubmitWait(p);
 
-    if(gmOn) fgSolveGm(p, 200.0f);
+    if(gmOn) {
+        const uint64_t g0Ns = pvNowNs();
+        fgSolveGm(p, 200.0f);
+        p->fgGmNs.fetch_add(pvNowNs() - g0Ns, std::memory_order_relaxed);
+        p->fgGmN.fetch_add(1, std::memory_order_relaxed);
+    }
     else for(int i = 0; i < 6; i++) p->fgGm[i] = 0.0f;
 
     // 4. Stabilise curr, solve flow coarse->fine, expand + GM add-back, synthesize.
@@ -2292,6 +2306,14 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range)
         }
     }
 
+    {
+        const uint64_t wNs = pvNowNs() - wT0Ns;
+        p->fgWLatNs.fetch_add(wNs, std::memory_order_relaxed);
+        p->fgWN.fetch_add(1, std::memory_order_relaxed);
+        uint64_t m = p->fgWMaxNs.load(std::memory_order_relaxed);
+        while(wNs > m && !p->fgWMaxNs.compare_exchange_weak(m, wNs)) {}
+        if(wNs > 15000000ull) p->fgWLate.fetch_add(1, std::memory_order_relaxed);
+    }
     // GPU completion of the synth is fence-confirmed: safe for the present loop to blit fgOut.
     p->fgOutReady.store(seq, std::memory_order_release);
 }
@@ -2353,6 +2375,18 @@ void renderLoop(Presenter* p)
     uint64_t hudMarkNs = 0;
     int hudR = 0, hudS = 0, hudD = 0;
     double hudGpuAcc = 0.0;
+
+    // Present-rhythm diagnostics: per-present kind and spacing (0.1 ms units) plus
+    // decode-arrival jitter, logged every 3 s. This is the objective record of what the
+    // eye receives: an even R/S alternation at 16.7 ms reads as smooth 60.
+    char seqK[192];
+    unsigned seqDt[192];
+    int seqI = 0;
+    uint64_t seqPrevNs = 0;
+    uint64_t seqMarkNs = 0;
+    uint64_t lastRealNs = 0;
+    double jitAccMs = 0.0;
+    uint64_t jitN = 0;
 
     while(p->running.load(std::memory_order_relaxed)) {
         if(recreatePending) {
@@ -2689,6 +2723,65 @@ void renderLoop(Presenter* p)
             ratePrevPresented = pr;
             ratePrevSynth = sy;
             ratePrevDecode = de;
+        }
+        // Present-kind ring: R = real, S = synth, D = duplicate slot, each with the spacing
+        // since the previous present in 0.1 ms. Reported every 3 s alongside worker latency.
+        {
+            const char k = haveNew ? 'R' : (synthPresent ? 'S' : 'D');
+            seqK[seqI % 192] = k;
+            seqDt[seqI % 192] = seqPrevNs
+                    ? (unsigned)((lastPresentNs - seqPrevNs) / 100000ull) : 0;
+            seqI++;
+            seqPrevNs = lastPresentNs;
+            if(haveNew) {
+                if(lastRealNs) {
+                    double devMs = (double)(lastPresentNs - lastRealNs) / 1e6 - 33.333;
+                    if(devMs < 0.0) devMs = -devMs;
+                    jitAccMs += devMs;
+                    jitN++;
+                }
+                lastRealNs = lastPresentNs;
+            }
+            if(seqMarkNs && lastPresentNs - seqMarkNs >= 3000000000ull) {
+                const int n = seqI < 192 ? seqI : 192;
+                char line[512];
+                int o = 0;
+                for(int i = 0; i < n && o < 460; i++) {
+                    const int idx = (seqI - n + i + 384) % 192;
+                    o += snprintf(line + o, sizeof(line) - o, "%c%u ", seqK[idx], seqDt[idx]);
+                }
+                line[o] = 0;
+                double dtAvg = 0.0;
+                unsigned dtMax = 0;
+                for(int i = 0; i < n; i++) {
+                    dtAvg += (double)seqDt[i];
+                    if(seqDt[i] > dtMax) dtMax = seqDt[i];
+                }
+                if(n) dtAvg /= (double)n;
+                const uint64_t wN = p->fgWN.load(std::memory_order_relaxed);
+                const double wAvg = wN ? (double)p->fgWLatNs.load(std::memory_order_relaxed)
+                                       / (double)wN / 1e6 : 0.0;
+                const double wMax = (double)p->fgWMaxNs.load(std::memory_order_relaxed) / 1e6;
+                const uint64_t gN = p->fgGmN.load(std::memory_order_relaxed);
+                const double gAvg = gN ? (double)p->fgGmNs.load(std::memory_order_relaxed)
+                                        / (double)gN / 1e6 : 0.0;
+                PV_LOGI("fgseq(0.1ms): %s| dtAvg=%.1f dtMax=%.1f | worker avg=%.1f max=%.1f "
+                        "late=%llu gm=%.2f | decJit=%.1fms",
+                        line, dtAvg / 10.0, dtMax / 10.0, wAvg, wMax,
+                        (unsigned long long)p->fgWLate.load(std::memory_order_relaxed), gAvg,
+                        jitN ? jitAccMs / (double)jitN : 0.0);
+                seqI = 0;
+                seqMarkNs = lastPresentNs;
+                jitAccMs = 0.0;
+                jitN = 0;
+                p->fgWLatNs.store(0, std::memory_order_relaxed);
+                p->fgWN.store(0, std::memory_order_relaxed);
+                p->fgWMaxNs.store(0, std::memory_order_relaxed);
+                p->fgWLate.store(0, std::memory_order_relaxed);
+                p->fgGmNs.store(0, std::memory_order_relaxed);
+                p->fgGmN.store(0, std::memory_order_relaxed);
+            }
+            if(!seqMarkNs) seqMarkNs = lastPresentNs;
         }
         p->frameIdx++;
     }
