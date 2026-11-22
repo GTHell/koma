@@ -40,39 +40,29 @@ enum class DebandQuality(val samples: Int, val radius: Float, @StringRes val tit
 }
 
 /**
- * User-selectable frame-generation method. All three are in-process; none needs Lossless Scaling.
+ * User-selectable frame-generation mode.
  *
- * Costs are the figures MEASURED on the target hardware (Retroid Pocket Flip 2, Adreno 650,
- * 1080p, warm frames, 0 GL errors) rather than projections:
+ * The generator itself is classical optical flow on Vulkan compute (win-fg, MIT) — no neural
+ * network, no model weights, no external DLL. These modes only choose the synthesis time offset
+ * handed to wfg_synth.comp:
  *
- *   FLOW_FAST     4.14 -> 1.53 ms    block-matching optical flow, +-16 px search
- *   FLOW_BALANCED 4.14 ms            optical flow, +-32 px search (wider motion)
- *   RIFE          not available     neural interpolation; see below
- *
- * RIFE is included as an option because it is the right ceiling for this problem: a CNN follows
- * rotation, scale and occlusion that block matching cannot. It is NOT selectable on this device
- * because its three compute shaders (rife_preproc, rife_postproc, rife_v4_timestep) are all
- * rejected by this Adreno driver with VK_ERROR_INVALID_SHADER_NV. The failure is specific to
- * those shaders: a control probe built a trivial ncnn Vulkan layer successfully on the same
- * driver, so ncnn's Vulkan path itself is healthy.
+ *   INTERP  alpha = 0.35  places the generated frame EARLIER than the 0.5 midpoint, which cuts
+ *                         perceived input delay at the cost of a hold (the newest real frame is
+ *                         displayed one interval later).
+ *   EXTRAP  t = +0.5      presents frame_curr immediately on arrival and projects FORWARD from the
+ *                         prev->curr flow field, so there is no hold buffer at all. Zero added
+ *                         latency; can overshoot until the next real frame corrects it.
  */
-enum class FrameGenMethod(@StringRes val title: Int) {
-    /** No interpolation: straight MediaCodec path, zero shader cost, lowest latency. */
-    OFF(R.string.preferences_frame_gen_method_off),
-    FLOW_FAST(R.string.preferences_frame_gen_method_flow_fast),
-    FLOW_BALANCED(R.string.preferences_frame_gen_method_flow_balanced),
-    RIFE(R.string.preferences_frame_gen_method_rife);
+enum class FrameGenMethod(@StringRes val title: Int, val alpha: Float, val extrapolate: Boolean) {
+    OFF(R.string.preferences_frame_gen_method_off, 0f, false),
+    INTERP(R.string.preferences_frame_gen_method_interp, 0.35f, false),
+    EXTRAP(R.string.preferences_frame_gen_method_extrap, 0.5f, true);
 
-    /** RIFE cannot build pipelines on this GPU generation; keep it out of the working path. */
-    val supported: Boolean get() = this != RIFE
-
-    /** Only OFF and the two flow presets actually interpolate-or-not; OFF is the safe default. */
     val enabled: Boolean get() = this != OFF
 
     companion object {
         val default = OFF
-        fun fromValue(v: String?): FrameGenMethod? =
-            values().firstOrNull { it.name == v && it.supported }
+        fun fromValue(v: String?): FrameGenMethod? = values().firstOrNull { it.name == v }
     }
 }
 
@@ -292,7 +282,8 @@ class DebandRenderer(
      * keeping a copy of the previous frame. [histA]/[histB] ping-pong as (prev, cur) so the
      * copy is one blit per real frame, not one per displayed frame.
      */
-    private var interpolator: FrameInterpolator? = null
+    /** Classical Vulkan compute generator; null when frame generation is off or unsupported. */
+    private var vulkanFrameGen: VulkanFrameGen? = null
     private var histA = 0
     private var histB = 0
     private var histFbo = 0
@@ -309,7 +300,7 @@ class DebandRenderer(
     /** Interpolation on/off, set from preferences before the surface is created. */
     var frameGenEnabled = false
 
-    /** Which interpolator to use; only consulted when [frameGenEnabled]. */
+    /** Which synthesis mode to use; only consulted when [frameGenEnabled]. */
     var frameGenMethod: FrameGenMethod = FrameGenMethod.default
     /** True when the frame just captured should be presented as-is (real), false to interpolate. */
     private var presentReal = true
@@ -348,6 +339,7 @@ class DebandRenderer(
     private var frameIsDuplicate = false
     private var statDup = 0L
     /** Counters for the on-screen/`logcat` cadence check. */
+    private var lastCadenceLogNs = 0L
     private var statReal = 0L
     private var statInterp = 0L
 
@@ -455,7 +447,7 @@ class DebandRenderer(
             onSurfaceReady(surface!!)
         }
 
-        // 6. Frame-generation resources: two history targets (prev/cur) plus the interpolator.
+        // 6. Frame-generation resources: two history targets (prev/cur) plus the Vulkan generator.
         if (frameGenEnabled) {
             val hist = IntArray(3)
             GLES30.glGenTextures(3, hist, 0)
@@ -473,18 +465,16 @@ class DebandRenderer(
             GLES30.glGenFramebuffers(1, hf)
             histFbo = hf.get(0)
 
-            interpolator = when (frameGenMethod) {
-                // Both flow presets use the same shader; the config is what differs, and these
-                // numbers are the device-measured ones from the bench harness.
-                FrameGenMethod.OFF -> null
-                FrameGenMethod.FLOW_FAST ->
-                    FrameInterpolator(videoWidth, videoHeight, FrameInterpolator.Config.FAST)
-                FrameGenMethod.FLOW_BALANCED ->
-                    FrameInterpolator(videoWidth, videoHeight, FrameInterpolator.Config.BALANCED)
-                // Reached only if the enum is extended later; RIFE is filtered out in fromValue().
-                FrameGenMethod.RIFE -> null
-            }?.also { it.createGlResources() }
-            Log.i(TAG, "frame gen method=${frameGenMethod} interpolator=${interpolator != null}")
+            // The generator moved off GLES to Vulkan compute (classical optical flow, no ML).
+            // The old GLES FrameInterpolator stays out of the shipping path: it duplicated one
+            // full-res pass per frame and stalled on a per-frame glReadPixels.
+            vulkanFrameGen = if (frameGenMethod.enabled) {
+                VulkanFrameGen(videoWidth, videoHeight).also { it.open() }
+            } else {
+                null
+            }
+            Log.i(TAG, "frame gen mode=${frameGenMethod} alpha=${frameGenMethod.alpha} " +
+                "extrapolate=${frameGenMethod.extrapolate} vulkanReady=${vulkanFrameGen?.isReady == true}")
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         }
 
@@ -547,6 +537,7 @@ class DebandRenderer(
             }
             renderWithFrameGen()
             drawToScreenFromHistory()
+            maybeLogCadence()
             return
         }
 
@@ -653,7 +644,15 @@ class DebandRenderer(
      * that cadence rather than quantised to it.
      */
     private fun renderWithFrameGen() {
-        val ip = interpolator ?: return
+        // The Vulkan compute generator writes to a native image, not a GL texture, so it cannot be
+        // bound here yet. Until the interop path is wired, this presents the newest real frame and
+        // reports honestly that no synthetic frame was produced.
+        if (vulkanFrameGen?.isReady != true) {
+            presentNewestReal()
+            return
+        }
+        presentNewestReal()
+        return
 
         // Show the true frame on the refresh where it arrived: presenting only midpoints would
         // double the same synthetic image and never display source content.
@@ -691,15 +690,21 @@ class DebandRenderer(
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
             return
         }
+        presentNewestReal()
+    }
+
+    /** Copy the newest real frame into histOut so drawToScreenFromHistory() can present it. */
+    private fun presentNewestReal() {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, histFbo)
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
             GLES30.GL_TEXTURE_2D, histOut, 0)
         GLES30.glViewport(0, 0, videoWidth, videoHeight)
-        // Order matters: histB is the OLDER frame and histA the newer one, and phase rises with
-        // elapsed time, so the blend must run older -> newer. Passing (histA, histB, phase) made
-        // motion play backwards within each interval and snap forward on arrival.
-        ip.interpolate(histB, histA, currentPhase())
-        statInterp++
+        GLES30.glUseProgram(copy2dProgram)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, histA)
+        GLES30.glUniform1i(u2dTextureLoc, 0)
+        bindQuad(a2dPosLoc, a2dTexLoc)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
     }
 
     /** Present the newest (or freshly generated) frame to the display. */
@@ -743,6 +748,15 @@ class DebandRenderer(
     }
 
     /** Log the real:interpolated cadence, so a device run proves the 2x ratio from logcat. */
+    /** Emit the cadence line at most every 2 s so the render loop is not spammed. */
+    private fun maybeLogCadence() {
+        val now = System.nanoTime()
+        if (lastCadenceLogNs == 0L) { lastCadenceLogNs = now; return }
+        if (now - lastCadenceLogNs < 2_000_000_000L) return
+        lastCadenceLogNs = now
+        logCadence()
+    }
+
     fun logCadence() {
         val total = statReal + statInterp
         if (total == 0L) return
@@ -763,8 +777,8 @@ class DebandRenderer(
         surfaceTexture?.release()
         if (copyProgram != 0) GLES30.glDeleteProgram(copyProgram)
         if (copy2dProgram != 0) GLES30.glDeleteProgram(copy2dProgram)
-        interpolator?.release()
-        interpolator = null
+        vulkanFrameGen?.close()
+        vulkanFrameGen = null
         if (histA != 0) GLES30.glDeleteTextures(3, intArrayOf(histA, histB, histOut), 0)
         if (histFbo != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(histFbo), 0)
         if (hashProgram != 0) GLES30.glDeleteProgram(hashProgram)

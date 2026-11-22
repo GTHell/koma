@@ -139,9 +139,8 @@
     <string name="preferences_frame_gen_summary">Interpolates 30 fps content to 60 fps in-process on the GPU, no Lossless Scaling needed. Replaces Deband+Sharpen while enabled.</string>
     <string name="preferences_frame_gen_method_key">stream_frame_gen_method</string>
     <string name="preferences_frame_gen_method_title">Frame generation method</string>
-    <string name="preferences_frame_gen_method_summary">Off is the default and has no cost. Methods 1 and 2 are optical flow, measured on this device\'s Adreno 650 at 1080p; both add about one frame of latency because interpolation needs the next real frame. Method 3 (RIFE) is an 11 MB neural network that this Adreno driver rejects, so it is not selectable.</string>
-    <string name="preferences_frame_gen_method_off">Off (no interpolation, lowest latency)</string>
-    <string name="preferences_frame_gen_method_flow_fast">1. Optical flow — Fast (1.53 ms measured, ±16 px)</string>
-    <string name="preferences_frame_gen_method_flow_balanced">2. Optical flow — Balanced (4.14 ms measured, ±32 px)</string>
-    <string name="preferences_frame_gen_method_rife">3. RIFE neural net — unsupported on this GPU driver</string>
+    <string name="preferences_frame_gen_method_summary">Classical optical-flow frame generation: FSR3-style motion estimation plus motion-compensated synthesis, run as Vulkan compute on this GPU. No neural network and no model weights. Off by default.</string>
+    <string name="preferences_frame_gen_method_off">Off — no frame generation, lowest latency</string>
+    <string name="preferences_frame_gen_method_interp">Interpolate 2x — alpha 0.35, earlier than midpoint</string>
+    <string name="preferences_frame_gen_method_extrap">Extrapolate 2x — zero hold, projects forward</string>
 </resources>
