@@ -38,7 +38,14 @@ layout(binding = 34) uniform sampler2D uPredictor; // coarser flow, full-res px 
 layout(binding = 48, rgba16f) uniform writeonly image2D uFlow; // flow, full-res px (.xy)
 
 const int BR = 1; // block half-window  -> (2*BR+1)^2 tap SAD  (3x3)
-const int SR = 3; // search radius      -> (2*SR+1)^2 candidates (+-3)
+// Search radius per level. REVERTED from SR_COARSE=6 after on-device regression: a wide
+// coarse window lets small-level blocks lock onto WRONG distant matches (repeating
+// textures -> poisoned predictors -> ghosting everywhere), and the 3.4x candidate cost
+// spiked the worker past its slot budget (D beats, visible Hz collapse). Both SR=3.
+// If pans must track further, the correct move is an EXTRA COARSER LEVEL (L4), which
+// extends range through the predictor chain without widening any level's error surface.
+const int SR_COARSE = 3;
+const int SR_FINE   = 3;
 
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
@@ -52,6 +59,8 @@ void main() {
     float toLevel = exp2(-float(level)); // full-res px -> level-i texels
     vec2 predFull = textureLod(uPredictor, uv, 0.0).xy;
     vec2 predLevel = predFull * toLevel;
+
+    int SR = (level >= 3u) ? SR_COARSE : SR_FINE;
 
     float bestSad = 3.402823466e+38;
     vec2  bestDisp = predLevel;

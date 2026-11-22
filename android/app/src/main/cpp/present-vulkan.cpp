@@ -229,6 +229,8 @@ struct Presenter {
     std::atomic<uint64_t> fgWLate{0};
     std::atomic<uint64_t> fgGmNs{0};
     std::atomic<uint64_t> fgGmN{0};
+    std::atomic<double> fgGmMagSum{0.0};   // |GM translation| px, pan-speed telemetry
+    std::atomic<double> fgGmMagMax{0.0};
     // Frame generation selected by the APP SETTING (0 = off, 1 = extrapolation), set from Kotlin
     // at open(). The debug.pv.fg prop overrides this for bring-up only.
     std::atomic<int> fgAppMode{0};
@@ -2303,6 +2305,14 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range, d
         fgSolveGm(p, 200.0f);
         p->fgGmNs.fetch_add(pvNowNs() - g0Ns, std::memory_order_relaxed);
         p->fgGmN.fetch_add(1, std::memory_order_relaxed);
+        {
+            const double mag = sqrt((double)p->fgGm[0] * p->fgGm[0]
+                                  + (double)p->fgGm[1] * p->fgGm[1]);
+            p->fgGmMagSum.store(p->fgGmMagSum.load(std::memory_order_relaxed) + mag,
+                                 std::memory_order_relaxed);   // single writer: the worker
+            double m0 = p->fgGmMagMax.load(std::memory_order_relaxed);
+            while(mag > m0 && !p->fgGmMagMax.compare_exchange_weak(m0, mag)) {}
+        }
     }
     else for(int i = 0; i < 6; i++) p->fgGm[i] = 0.0f;
 
@@ -3053,10 +3063,13 @@ void renderLoop(Presenter* p)
                 const uint64_t gN = p->fgGmN.load(std::memory_order_relaxed);
                 const double gAvg = gN ? (double)p->fgGmNs.load(std::memory_order_relaxed)
                                         / (double)gN / 1e6 : 0.0;
+                const double gmMagAvg = gN ? p->fgGmMagSum.load(std::memory_order_relaxed)
+                                            / (double)gN : 0.0;
                 PV_LOGI("fgseq(0.1ms): %s| dtAvg=%.1f dtMax=%.1f | worker avg=%.1f max=%.1f "
-                        "late=%llu gm=%.2f | decJit=%.1fms",
+                        "late=%llu gm=%.2f gmV=%.1f/%.1fpx | decJit=%.1fms",
                         line, dtAvg / 10.0, dtMax / 10.0, wAvg, wMax,
                         (unsigned long long)p->fgWLate.load(std::memory_order_relaxed), gAvg,
+                        gmMagAvg, p->fgGmMagMax.load(std::memory_order_relaxed),
                         jitN ? jitAccMs / (double)jitN : 0.0);
                 seqI = 0;
                 seqMarkNs = lastPresentNs;
@@ -3067,6 +3080,8 @@ void renderLoop(Presenter* p)
                 p->fgWMaxNs.store(0, std::memory_order_relaxed);
                 p->fgWLate.store(0, std::memory_order_relaxed);
                 p->fgGmNs.store(0, std::memory_order_relaxed);
+                p->fgGmMagSum.store(0.0, std::memory_order_relaxed);
+                p->fgGmMagMax.store(0.0, std::memory_order_relaxed);
                 p->fgGmN.store(0, std::memory_order_relaxed);
             }
             if(!seqMarkNs) seqMarkNs = lastPresentNs;
