@@ -250,6 +250,7 @@ struct Presenter {
     double   timingCompMs = 0.0;           // measured offset between our clock and scanout
     bool     refreshKnown = false;
     bool     timingHave = false;
+    uint64_t schedGridNs = 0;             // absolute refresh grid for scheduled present
     double dispLatSumMs = 0.0, dispLatMaxMs = 0.0;
     uint64_t dispLatN = 0;
     double fgLastAlpha = 1.5;             // compose alpha of the last consumed pair
@@ -2719,15 +2720,23 @@ void renderLoop(Presenter* p)
             { std::lock_guard<std::mutex> lk(p->pubMutex); nw = p->newest; }
             pendingDecode = nw != nullptr;   // AHB path: any fresh buffer counts as pending
         }
-        // SCHEDULED PRESENT pacing: when each frame is aimed at a specific vsync, submitting
-        // faster than the panel refreshes is pure waste - the extra frames are replaced
-        // before scanout (the overshoot showed up as present=68/s with a scheduled target).
-        // A hard floor of one present per refresh keeps the target meaningful and the
-        // cadence at a true 60.
-        if(p->schedOn && lastPresentNs && p->refreshNs
-           && nowNs - lastPresentNs < p->refreshNs) {
-            std::this_thread::sleep_for(std::chrono::microseconds(300));
-            continue;
+        // SCHEDULED PRESENT pacing on an ABSOLUTE refresh grid. Relative pacing
+        // ("last present + refresh") accumulated every sleep overshoot as drift and lost a
+        // whole slot whenever the overshoot crossed a refresh boundary - that was present at
+        // 57/s instead of 60. An absolute grid advances by exactly one refresh per present,
+        // so overshoot corrects itself on the next slot instead of compounding.
+        if(p->schedOn && p->refreshNs) {
+            if(!p->schedGridNs) p->schedGridNs = nowNs;
+            if(nowNs + 300000ull < p->schedGridNs) {   // early for this slot: wait it out
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                continue;
+            }
+            // Do NOT advance here: the grid must advance only when a frame is actually
+            // presented (see the post-present block). Advancing on gate passage let the grid
+            // run ahead of reality and starve the synth slots.
+            if(nowNs > p->schedGridNs + 2 * p->refreshNs) {
+                p->schedGridNs = nowNs;               // long stall: resync, never burst
+            }
         }
         if(fgActive && lastPresentNs && !pendingDecode) {
             if(!gridNextNs) gridNextNs = lastPresentNs + frameNs;
@@ -3155,6 +3164,10 @@ void renderLoop(Presenter* p)
         }
 
         p->nPresented++;
+        if(p->schedOn && p->refreshNs) {
+            if(!p->schedGridNs) p->schedGridNs = lastPresentNs;
+            p->schedGridNs += p->refreshNs;     // one slot per PRESENTED frame
+        }
         if(blend) p->nBlend++;
         if(synthPresent) {
             p->nSynth++;
