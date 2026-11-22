@@ -2647,6 +2647,7 @@ void renderLoop(Presenter* p)
         }
 
         bool haveNew = false;
+        bool evenSlot = true;   // set below when grid-lock decides the phase
         ImportedFrame* fCur = nullptr;
         ImportedFrame* fPrev = nullptr;
         if(p->srcMode != 0) {
@@ -2662,7 +2663,7 @@ void renderLoop(Presenter* p)
             // phase - the same one-slot budget PxPlay spends for its dead-locked feel.
             // debug.pv.gridlock 0 restores present-on-arrival.
             const bool gridlock = propInt("debug.pv.gridlock", 1) != 0;
-            const bool evenSlot = ((gridSlotN & 1ull) == 0ull);
+            evenSlot = ((gridSlotN & 1ull) == 0ull);
             gridSlotN++;
             if(!gridlock || evenSlot) {
                 haveNew = p->yuvNewest != fgLastSlot;
@@ -2681,6 +2682,12 @@ void renderLoop(Presenter* p)
             // the frame that arrived one interval ago (fPrev). The worker still consumes the
             // NEWEST pair - only the presented image changes. Mode 1 (extrapolate) presents
             // the newest immediately as before.
+            // Mode-2 ANCHORING swap (must stay ON under grid-lock too): the even slot
+            // displays N-1 so the mid(N-1,N) synth lands between its true displayed
+            // neighbours. Disabling this under grid-lock made every mid one pair stale:
+            // k ~ 3 (early), 44.6% of triples outside the band, duplicates 50% - the
+            // anchoring, not latency, is what this swap buys. PxPlay's FG-ON holds its
+            // reals the same way.
             if(fgMode == 2 && p->fgReady && p->yuvPrev >= 0) {
                 ImportedFrame* held = fCur;
                 fCur = fPrev;
@@ -2914,7 +2921,9 @@ void renderLoop(Presenter* p)
             // to extrapolate the current pair one further interval out, so the NEXT slot
             // gets fresh warped content instead of a repeat. PxPlay's constant-60Hz feel
             // under console stalls is exactly this trade (warp over 30Hz beat).
-            if(fgMode != 0 && p->fgReady && !haveNew && !p->fgBroken && p->srcMode != 0 && propInt("debug.pv.chase", 1) != 0) {
+            if(fgMode != 0 && p->fgReady && !p->fgBroken && p->srcMode != 0
+               && propInt("debug.pv.chase", 1) != 0
+               && ((!haveNew && evenSlot) || !synthPresent)) {
                 {
                     std::lock_guard<std::mutex> lk(p->fgMtx);
                     p->fgChaseReq.fetch_add(1);
