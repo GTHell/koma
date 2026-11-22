@@ -241,7 +241,7 @@ struct Presenter {
     VkDescriptorSet fgSets[16] = {};
     // fgSets indices: 0 lumaP, 1 lumaC, 2-4 downsampleP L0->1..L2->3, 5-7 downsampleC,
     // 8 reduce, 9 prewarp L3, 10 prewarp L2, 11 flow L3, 12 flow L2, 13 expand, 14 synth.
-    VkPipeline fgPipes[7] = {};            // luma, downsample, reduce, prewarp, flow, expand, synth
+    VkPipeline fgPipes[8] = {};            // luma, downsample, reduce, prewarp, flow, expand, synth, select
     VkBuffer fgUbo = VK_NULL_HANDLE;
     VkDeviceMemory fgUboMem = VK_NULL_HANDLE;
     uint8_t* fgUboMap = nullptr;
@@ -1999,7 +1999,7 @@ void fgDestroy(Presenter* p)
         p->fgCmdPool = VK_NULL_HANDLE;
     }
     if(p->fgFence) { vkDestroyFence(p->device, p->fgFence, nullptr); p->fgFence = VK_NULL_HANDLE; }
-    for(int i = 0; i < 7; i++)
+    for(int i = 0; i < 8; i++)
         if(p->fgPipes[i]) vkDestroyPipeline(p->device, p->fgPipes[i], nullptr);
     if(p->fgBlitPlanes) { vkDestroyPipeline(p->device, p->fgBlitPlanes, nullptr); p->fgBlitPlanes = VK_NULL_HANDLE; }
     if(p->fgPipeLayout) vkDestroyPipelineLayout(p->device, p->fgPipeLayout, nullptr);
