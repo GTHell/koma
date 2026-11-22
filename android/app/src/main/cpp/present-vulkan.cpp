@@ -194,6 +194,15 @@ struct Presenter {
     VkDeviceSize yuvPitch[3][2] = {};     // [slot][plane] row pitches in bytes
     bool ringReady = false;
     int yuvNewest = -1, yuvPrev = -1;     // guarded by pubMutex
+    uint64_t yuvPts[3] = {};               // codec PTS (us) per ring slot, same guard
+    // Console pacing telemetry: per-PAIR true pts delta, accumulated on the present
+    // thread and logged/reset on the 5 s rate cadence. pts is the ENCODE timestamp,
+    // so these deltas are the console's own frame pacing - network/decode jitter
+    // does not touch them (that's the point).
+    uint32_t paceN = 0, paceBad = 0;        // pairs counted / pts missing or insane
+    double paceSum = 0.0, paceSq = 0.0;
+    double paceMin = 1e9, paceMax = 0.0;
+    uint32_t paceHist[8] = {};             // <25, 25-30, 30-33, 33-35, 35-38, 38-43, 43-50, 50+ ms
     uint32_t vidW = 0, vidH = 0;          // stream resolution, set on the first decoded frame
 
     // ---- Stage-2 classical frame generation (all resources lazily created) ----
@@ -287,7 +296,9 @@ struct Presenter {
         uint64_t seq;
         int ringSlot;
         int model, range;
+        double ptsDms = 0.0;        // true console interval of this pair (encode pts delta)
     } fgPending{};
+    double fgPaceEmaMs = 0.0;      // EMA of ptsDms - the smoothed console clock (worker side)
     uint64_t fgSeq = 0;                   // pairs handed to the worker (fgMtx)
     int fgThreadPairs = 0;                // worker-side: pairs consumed (thread-local state base)
     float fgGm[6] = {};                   // worker-thread-private solved affine
@@ -1351,7 +1362,7 @@ void copyYuvToRing(Presenter* p, int slot, const uint8_t* data, int w, int h,
 }
 
 void publishYuvFrame(Presenter* p, const uint8_t* data, size_t size,
-                     int w, int h, int stride, int slice, int colorFormat)
+                     int w, int h, int stride, int slice, int colorFormat, int64_t pts_us)
 {
     if(!p->ready || w <= 0 || h <= 0) return;
     if(stride < w) stride = w;      // defensive: some codecs omit these keys
@@ -1376,6 +1387,7 @@ void publishYuvFrame(Presenter* p, const uint8_t* data, size_t size,
     copyYuvToRing(p, slot, data, w, h, stride, slice, colorFormat);
     {
         std::lock_guard<std::mutex> lk(p->pubMutex);
+        p->yuvPts[slot] = (uint64_t)pts_us;
         p->yuvPrev = cur >= 0 ? cur : slot;
         p->yuvNewest = slot;
         p->vidW = (uint32_t)w;
@@ -2149,7 +2161,7 @@ void fgSubmitAsync(Presenter* p)
 // exists run the flow chain for (prev, curr) and synthesize the in-between frame at `alpha`.
 // All Vulkan work is submitted from this thread; the present loop only ever reads fgOut AFTER
 // fgOutSeq was bumped, which happens only once this thread's fence confirmed GPU completion.
-void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range)
+void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range, double ptsDms)
 {
     const uint64_t wT0Ns = pvNowNs();
     // Wait the PREVIOUS pair's async synth fence here: ~33 ms after that submit, the GPU is
@@ -2164,7 +2176,27 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range)
     // (PxPlay-style): with the newest real reserved for the next R-slot, even spacing demands
     // the EXACT midpoint 0.5 - the early-midpoint 0.35 existed to shave latency that the
     // one-interval hold already pays for.
-    if(alpha <= 0.0f) alpha = (propInt("debug.pv.fg", 2) == 1) ? 1.5f : 0.5f;
+    if(alpha <= 0.0f) {
+        if(propInt("debug.pv.fg", 2) == 1) {
+            alpha = 1.5f;
+        } else {
+            // Held-midpoint, CONSOLE-CLOCK paced (PushFPS-style frame pacing repair).
+            // The display grid is an even 33.34 ms, but the console encodes unevenly
+            // (measured on device: ptsD std 2-5 ms, skipped beats to 65 ms under aim
+            // load). A fixed 0.5 lets displayed motion speed wobble by the same per-pair
+            // error; pacing the synth against an EMA of the console clock keeps motion
+            // even in console time: alpha = 16.67 * ema / (33.34 * ptsD), clamped so an
+            // outlier can only step, never jump. Raw ptsD alone is not used - a raw
+            // 65 ms pair would make one frame visibly crawl.
+            double dms = (ptsDms > 10.0 && ptsDms < 200.0) ? ptsDms : 33.34;
+            double ema = p->fgPaceEmaMs > 1.0 ? p->fgPaceEmaMs : 33.34;
+            ema += 0.15 * (dms - ema);
+            p->fgPaceEmaMs = ema;
+            alpha = (float)(16.67 * ema / (33.34 * dms));
+            if(alpha < 0.20f) alpha = 0.20f;
+            if(alpha > 0.80f) alpha = 0.80f;
+        }
+    }
 
     // Pair roles rotate: refresh the descriptors that name the fgColor slots.
     fgWriteImg(p, p->fgSets[0], 32, p->fgColor[prevSlot].view, false);
@@ -2278,10 +2310,12 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range)
     fgDispatch(p, p->fgCmd, 7, p->fgSets[15],
                (p->fgSel.w + 7) / 8, (p->fgSel.h + 7) / 8);
     fgMemBarrier(p->fgCmd);
-    // SelU (bytes 160..176): flowScale + t; matches the compose position exactly.
+    // SelU (bytes 160..176): flowScale + t. t rides the SAME paced alpha as the compose
+    // (console-clock EMA), so the candidate projection and the final sample agree.
     {
         float fs = (float)propInt("debug.pv.fgfs", 100) / 100.0f;
-        float sel[4] = { fs, 0.5f, 0.f, 0.f };
+        float selT = alpha > 1.0f ? 1.0f : (alpha < 0.0f ? 0.0f : alpha);
+        float sel[4] = { fs, selT, 0.f, 0.f };
         memcpy(p->fgUboMap + 160, sel, sizeof(sel));
     }
     // SynthU: flowScale, alpha, beta, lambda, epsilon, photoScale, 2 pads, hudRect(disabled).
@@ -2451,7 +2485,7 @@ void fgThreadFunc(Presenter* p)
         if(p->fgThreadPairs < 3)
             PV_LOGI("fg pair: seq=%llu slot=%d model=%d range=%d",
                     (unsigned long long)pair.seq, pair.ringSlot, pair.model, pair.range);
-        fgRunPair(p, consumed, pair.ringSlot, pair.model, pair.range);
+        fgRunPair(p, consumed, pair.ringSlot, pair.model, pair.range, pair.ptsDms);
     }
 }
 
@@ -2658,12 +2692,34 @@ void renderLoop(Presenter* p)
                 // The ring slot this frame lives in: yuvNewest captured under the pubMutex
                 // above == the slot the worker must copy from.
                 int ringSlot = -1;
+                uint64_t ptCur = 0, ptPrev = 0;
                 {
                     std::lock_guard<std::mutex> lk(p->pubMutex);
                     ringSlot = p->yuvNewest;
+                    int rs2 = p->yuvPrev;
+                    if(ringSlot >= 0) ptCur = p->yuvPts[ringSlot];
+                    if(rs2 >= 0 && rs2 != ringSlot) ptPrev = p->yuvPts[rs2];
+                }
+                // True console pacing for this pair (encode timestamps, network-immune).
+                double pairDms = 0.0;
+                if(ptCur > 0 && ptPrev > 0 && ptCur > ptPrev && ptCur - ptPrev < 400000ull) {
+                    double dms = (double)(ptCur - ptPrev) / 1000.0;   // us -> ms
+                    pairDms = dms;
+                    p->paceN++;
+                    p->paceSum += dms;
+                    p->paceSq += dms * dms;
+                    if(dms < p->paceMin) p->paceMin = dms;
+                    if(dms > p->paceMax) p->paceMax = dms;
+                    int bkt = dms < 25.0 ? 0 : dms < 30.0 ? 1 : dms < 33.0 ? 2 :
+                              dms < 35.0 ? 3 : dms < 38.0 ? 4 : dms < 43.0 ? 5 :
+                              dms < 50.0 ? 6 : 7;
+                    p->paceHist[bkt]++;
+                } else if(ptCur == 0 || ptPrev == 0) {
+                    p->paceBad++;
                 }
                 if(ringSlot >= 0) {
                     std::lock_guard<std::mutex> lk(p->fgMtx);
+                    p->fgPending.ptsDms = pairDms;
                     p->fgPending.seq = ++p->fgSeq;
                     p->fgPending.ringSlot = ringSlot;
                     p->fgPending.model = model;
@@ -2857,6 +2913,24 @@ void renderLoop(Presenter* p)
         if(lastPresentNs - rateMarkNs > 5000000000ull) {
             double dt = (double)(lastPresentNs - rateMarkNs) / 1e9;
             uint64_t pr = p->nPresented.load(), sy = p->nSynth.load(), de = p->nDecode.load();
+            // Console pacing report (same cadence): the per-pair pts deltas measured above.
+            if(p->paceN >= 8 || p->paceBad > 0) {
+                if(p->paceN >= 8) {
+                    double avg = p->paceSum / p->paceN;
+                    double var = p->paceSq / p->paceN - avg * avg;
+                    if(var < 0.0) var = 0.0;
+                    PV_LOGI("pacing: ptsD avg=%.2fms std=%.2f min=%.1f max=%.1f n=%u | "
+                            "hist <25:%u 25-30:%u 30-33:%u 33-35:%u 35-38:%u 38-43:%u 43-50:%u 50+:%u",
+                            avg, sqrt(var), p->paceMin, p->paceMax, p->paceN,
+                            p->paceHist[0], p->paceHist[1], p->paceHist[2], p->paceHist[3],
+                            p->paceHist[4], p->paceHist[5], p->paceHist[6], p->paceHist[7]);
+                } else {
+                    PV_LOGI("pacing: pts unavailable (n=%u bad=%u)", p->paceN, p->paceBad);
+                }
+            }
+            p->paceN = 0; p->paceBad = 0; p->paceSum = 0.0; p->paceSq = 0.0;
+            p->paceMin = 1e9; p->paceMax = 0.0;
+            memset(p->paceHist, 0, sizeof(p->paceHist));
             PV_LOGI("rate: present=%.1f/s (synth %.1f/s) decode=%.1f/s",
                     (double)(pr - ratePrevPresented) / dt,
                     (double)(sy - ratePrevSynth) / dt,
@@ -2971,9 +3045,10 @@ Java_com_metallic_chiaki_stream_VkPresenter_nativeSourceMode(JNIEnv*, jclass)
 // Called by the decoder's output thread (chiaki-jni.c sessionSetVkPresenter) with the codec's
 // linear ByteBuffer frame: copies it into a Vulkan-owned NV12 ring slot.
 void pv_publish_yuv(void *user, const uint8_t *data, size_t size,
-                    int width, int height, int stride, int slice_height, int color_format)
+                    int width, int height, int stride, int slice_height, int color_format,
+                    int64_t pts_us)
 {
-    publishYuvFrame((Presenter *)user, data, size, width, height, stride, slice_height, color_format);
+    publishYuvFrame((Presenter *)user, data, size, width, height, stride, slice_height, color_format, pts_us);
 }
 
 static jboolean pv_supported_impl(void)

@@ -416,7 +416,8 @@ JNIEXPORT void JNICALL JNI_FCN(sessionSetSurface)(JNIEnv *env, jobject obj, jlon
  * the Vulkan presenter (pv_publish_yuv in present-vulkan.cpp) without any Surface in between.
  */
 extern void pv_publish_yuv(void *user, const uint8_t *data, size_t size,
-	int width, int height, int stride, int slice_height, int color_format);
+	int width, int height, int stride, int slice_height, int color_format,
+	int64_t pts_us);
 
 JNIEXPORT void JNICALL JNI_FCN(sessionSetVkPresenter)(JNIEnv *env, jobject obj, jlong ptr, jlong presenter_handle)
 {

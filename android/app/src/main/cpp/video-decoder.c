@@ -183,7 +183,8 @@ beach:
 
 void android_chiaki_video_decoder_set_frame_sink(AndroidChiakiVideoDecoder *decoder,
 	void (*sink)(void *user, const uint8_t *data, size_t size,
-		int width, int height, int stride, int slice_height, int color_format),
+		int width, int height, int stride, int slice_height, int color_format,
+		int64_t pts_us),
 	void *user)
 {
 	chiaki_mutex_lock(&decoder->codec_mutex);
@@ -282,7 +283,8 @@ static void *android_chiaki_video_decoder_output_thread_func(void *user)
 				if(buf)
 					decoder->frame_sink(decoder->sink_user, buf, info.size,
 						decoder->out_width, decoder->out_height, decoder->out_stride,
-						decoder->out_slice_height, decoder->out_color_format);
+						decoder->out_slice_height, decoder->out_color_format,
+						(int64_t)info.presentationTimeUs);
 			}
 			AMediaCodec_releaseOutputBuffer(decoder->codec, (size_t)status,
 				!decoder->frame_sink && info.size != 0);
