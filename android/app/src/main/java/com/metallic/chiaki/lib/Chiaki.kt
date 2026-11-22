@@ -208,13 +208,11 @@ data class ControllerState constructor(
 
 	infix fun or(o: ControllerState) = ControllerState(
 		buttons = buttons or o.buttons,
-		// ANALOG TRIGGERS: when either side has an axis sample, the analog value wins outright
-		// instead of max()-ing against the digital 255 the key path writes on its threshold
-		// press. maxOf here was what turned a half squeeze into full throttle.
-		l2State = if(l2HasAxis || o.l2HasAxis) (if(l2HasAxis) l2State else o.l2State)
-		          else maxOf(l2State, o.l2State),
-		r2State = if(r2HasAxis || o.r2HasAxis) (if(r2HasAxis) r2State else o.r2State)
-		          else maxOf(r2State, o.r2State),
+		// Plain max for triggers. Axis-vs-key arbitration happens in StreamInput's KEY path
+		// (the key is ignored while the device reports a trigger axis); doing it here would
+		// also suppress the on-screen L2/R2 buttons, which write an explicit 255 on press.
+		l2State = maxOf(l2State, o.l2State),
+		r2State = maxOf(r2State, o.r2State),
 		leftX = maxAbs(leftX, o.leftX),
 		leftY = maxAbs(leftY, o.leftY),
 		rightX = maxAbs(rightX, o.rightX),

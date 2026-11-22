@@ -40,9 +40,11 @@ class StreamInput(val context: Context, val preferences: Preferences)
 		// pinned the value at full speed for the rest of the squeeze (the 'trigger is 0 or 1'
 		// bug: half squeeze drove full throttle). The axis is authoritative whenever this
 		// frame HAS an axis sample for that trigger.
-		if(motionControllerState.l2State > 0U || motionControllerState.l2HasAxis)
+		// Analog axis wins where the pad has one: the key path already refuses to write when
+		// hasAxis is set, so this assignment is what makes a half squeeze a half squeeze.
+		if(motionControllerState.l2HasAxis)
 			controllerState.l2State = motionControllerState.l2State
-		if(motionControllerState.r2State > 0U || motionControllerState.r2HasAxis)
+		if(motionControllerState.r2HasAxis)
 			controllerState.r2State = motionControllerState.r2State
 
 		return controllerState or touchControllerState
@@ -134,11 +136,16 @@ class StreamInput(val context: Context, val preferences: Preferences)
 		when(event.keyCode)
 		{
 			KeyEvent.KEYCODE_BUTTON_L2 -> {
-				keyControllerState.l2State = if(event.action == KeyEvent.ACTION_DOWN) UByte.MAX_VALUE else 0U
+				// If the pad reports L2 as an ANALOG AXIS, the key is only the digital threshold
+				// crossing: writing 255 here pinned every squeeze to full throttle because the
+				// merge is max(). Leave the axis value in charge.
+				if(!motionControllerState.l2HasAxis)
+					keyControllerState.l2State = if(event.action == KeyEvent.ACTION_DOWN) UByte.MAX_VALUE else 0U
 				return true
 			}
 			KeyEvent.KEYCODE_BUTTON_R2 -> {
-				keyControllerState.r2State = if(event.action == KeyEvent.ACTION_DOWN) UByte.MAX_VALUE else 0U
+				if(!motionControllerState.r2HasAxis)
+					keyControllerState.r2State = if(event.action == KeyEvent.ACTION_DOWN) UByte.MAX_VALUE else 0U
 				return true
 			}
 		}
@@ -188,14 +195,30 @@ class StreamInput(val context: Context, val preferences: Preferences)
 		motionControllerState.leftY = event.getAxisValue(MotionEvent.AXIS_Y).signedAxis()
 		motionControllerState.rightX = event.getAxisValue(MotionEvent.AXIS_Z).signedAxis()
 		motionControllerState.rightY = event.getAxisValue(MotionEvent.AXIS_RZ).signedAxis()
+		// Triggers: several pads report them on AXIS_LTRIGGER/RTRIGGER, others (racing wheels,
+		// many gamepads in XInput mode) on AXIS_BRAKE/AXIS_GAS. Read both and take whichever
+		// the device actually populates - reading only the first pair left those pads dead.
+		// The analog value is NOT forced every frame: a generic-motion event that carries no
+		// trigger data must not zero a held trigger, so the value is only taken when the
+		// device reports a trigger axis at all (hasAxis), or the key path had it above 0.
 		val l2Axis = event.getAxisValue(MotionEvent.AXIS_LTRIGGER)
 		val r2Axis = event.getAxisValue(MotionEvent.AXIS_RTRIGGER)
-		motionControllerState.l2State = l2Axis.unsignedAxis()
-		motionControllerState.r2State = r2Axis.unsignedAxis()
-		// A generic-motion event means this frame carries real axis samples for the triggers;
-		// from here on the analog value is authoritative over KEYCODE_BUTTON_L2/R2.
-		motionControllerState.l2HasAxis = true
-		motionControllerState.r2HasAxis = true
+		val brakeAxis = event.getAxisValue(MotionEvent.AXIS_BRAKE)
+		val gasAxis = event.getAxisValue(MotionEvent.AXIS_GAS)
+		val l2Val = maxOf(l2Axis, brakeAxis)
+		val r2Val = maxOf(r2Axis, gasAxis)
+		// Only claim axis authority when this event really carries a trigger sample. A device
+		// that reports triggers purely as buttons (KEYCODE_BUTTON_L2) must keep working.
+		val l2Has = l2Val > 0.0f || motionControllerState.l2HasAxis
+		val r2Has = r2Val > 0.0f || motionControllerState.r2HasAxis
+		if(l2Has) {
+			motionControllerState.l2State = l2Val.unsignedAxis()
+			motionControllerState.l2HasAxis = true
+		}
+		if(r2Has) {
+			motionControllerState.r2State = r2Val.unsignedAxis()
+			motionControllerState.r2HasAxis = true
+		}
 		motionControllerState.buttons = motionControllerState.buttons.let {
 			val dpadX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
 			val dpadY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
