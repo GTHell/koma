@@ -28,7 +28,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform SelU {
     float flowScale;   // px per flow unit (1.0 after expand)
     float t;           // temporal position of the generated frame (0.5 midpoint)
-    float pad0;
+    float subpixel;    // >0.5 enables the half-step refinement pass (costs ~2.8 ms)
     float pad1;
 } su;
 
@@ -103,6 +103,22 @@ void main() {
     for(int n = 0; n < 4; n++) {
         try_(P, fwdAt(pf + N4[n]));
         try_(P, bwdF01(pb + N4[n]));
+    }
+
+    // SUB-PIXEL REFINEMENT. All candidates are integer full-res pixels, so the winning
+    // vector is quantised; at t=0.5 even 0.5 px of error shows up as positional error on
+    // every generated frame. Refine over a half-step neighbourhood of the winner and keep
+    // whichever improves the two-end match. Cheap: 8 extra cost() calls on 1/4 the pixels.
+    if(su.subpixel > 0.5) {
+        const float H = 0.5;
+        const vec2 SUB[8] = vec2[8](
+            vec2( H, 0.0), vec2(-H, 0.0), vec2(0.0,  H), vec2(0.0, -H),
+            vec2( H,  H), vec2(-H, -H), vec2( H, -H), vec2(-H,  H));
+        for(int i = 0; i < 8; i++) {
+            vec2 cand = best + SUB[i];
+            float c = cost(P, cand);
+            if(c < bestCost) { bestCost = c; best = cand; }
+        }
     }
 
     imageStore(uSel, gid, vec4(best, bestCost, 0.0));

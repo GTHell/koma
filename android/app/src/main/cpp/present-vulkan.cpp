@@ -2425,7 +2425,11 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range, d
     {
         float fs = (float)propInt("debug.pv.fgfs", 100) / 100.0f;
         float selT = alpha > 1.0f ? 1.0f : (alpha < 0.0f ? 0.0f : alpha);
-        float sel[4] = { fs, selT, 0.f, 0.f };
+        // Sub-pixel refinement is OFF by default: it costs ~2.8 ms of worker wall time
+        // (7.6 -> 10.4 ms, 24 late frames/5 s) and its quality benefit cannot be measured
+        // without real gameplay motion. A/B it during play: debug.pv.subpx 1
+        float subpx = (float)(propInt("debug.pv.subpx", 0) != 0 ? 1 : 0);
+        float sel[4] = { fs, selT, subpx, 0.f };
         memcpy(p->fgUboMap + 160, sel, sizeof(sel));
     }
     // SynthU: flowScale, alpha, beta, lambda, epsilon, photoScale, 2 pads, hudRect(disabled).

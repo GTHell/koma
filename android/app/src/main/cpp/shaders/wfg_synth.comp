@@ -75,7 +75,13 @@ void main() {
     // BOTH real frames by fg_sel's two-end luma match: hard selection, no
     // scalar trust blending — the mechanism that used to collapse output into
     // copies of curr.
-    vec4 s = texture(uSel, uv);
+    // POINT-SAMPLE the select map, never bilinear. Bilinear here averaged the winning
+    // VECTORS of neighbouring texels, so at any moving edge the vector became a meaningless
+    // mixture of object and background motion - the dominant source of midpoint error
+    // (k spread). rp6-framegen's compose uses texelFetch for exactly this reason.
+    ivec2 selDim = textureSize(uSel, 0);
+    ivec2 selPx = clamp(ivec2(uv * vec2(selDim)), ivec2(0), selDim - 1);
+    vec4 s = texelFetch(uSel, selPx, 0);
     vec2 vUV = s.xy * fs * invDim;
 
     // Melt guard: cap displacement so a wrong vector can only smear locally.
