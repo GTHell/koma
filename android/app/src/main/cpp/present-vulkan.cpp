@@ -123,6 +123,8 @@ struct Presenter {
     VkExtent2D extent{};
     std::vector<VkImage> swapImages;
     std::vector<VkImageView> swapViews;
+    // Counter-rotation needed by the shader, derived from the surface's currentTransform.
+    int rotation = 0;
     VkRenderPass renderPass = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> framebuffers;
 
@@ -319,7 +321,39 @@ int createSwapchain(Presenter* p)
     sci.imageArrayLayers = 1;
     sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    sci.preTransform = caps.currentTransform;
+    // Rotation handling.
+    //
+    // preTransform tells the presentation engine whether the CONTENT we supply is already in the
+    // surface's transform. Setting it to currentTransform means "do not rotate for me", which
+    // forces the app to pre-rotate — and produces 90-degree-sideways video if it does not.
+    //
+    // Preferred: claim IDENTITY and let the compositor apply the device rotation, so the shader
+    // stays a plain blit. Only if IDENTITY is unsupported do we keep currentTransform and
+    // counter-rotate in the shader.
+    if(caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) {
+        sci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        // The compositor will rotate our content BY currentTransform. To end up upright we must
+        // pre-rotate by the complementary angle: 90 -> 270, 180 -> 180, 270 -> 90.
+        int deg = 0;
+        switch(caps.currentTransform) {
+        case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:  deg = 90;  break;
+        case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR: deg = 180; break;
+        case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR: deg = 270; break;
+        default: deg = 0; break;
+        }
+        p->rotation = deg ? (360 - deg) % 360 : 0;
+        PV_LOGI("preTransform=IDENTITY; currentTransform=%d (%d deg) -> shader rotation=%d",
+                (int)caps.currentTransform, deg, p->rotation);
+    } else {
+        sci.preTransform = caps.currentTransform;
+        switch(caps.currentTransform) {
+        case VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR:  p->rotation = 90;  break;
+        case VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR: p->rotation = 180; break;
+        case VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR: p->rotation = 270; break;
+        default: p->rotation = 0; break;
+        }
+        PV_LOGI("preTransform=CURRENT; shader rotation=%d (identity unsupported)", p->rotation);
+    }
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     sci.presentMode = mode;
     sci.clipped = VK_TRUE;
@@ -448,7 +482,7 @@ int createDescriptorsAndPipeline(Presenter* p)
     VkPushConstantRange pcr{};
     pcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     pcr.offset = 0;
-    pcr.size = sizeof(int);
+    pcr.size = sizeof(int) * 2;   // { mode, rotation }
 
     VkPipelineLayoutCreateInfo plci{};
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -554,6 +588,8 @@ int importBuffer(Presenter* p, AHardwareBuffer* ahb, ImportedFrame* out)
     AHardwareBuffer_describe(ahb, &desc);
     out->w = desc.width;
     out->h = desc.height;
+    PV_LOGI("AHB desc: %ux%u format=0x%x layers=%u usage=0x%llx",
+            desc.width, desc.height, desc.format, desc.layers, (unsigned long long)desc.usage);
 
     // Multi-plane formats are exposed as VK_FORMAT_UNDEFINED plus an externalFormat; the shader
     // still sees RGB because the sampler does the YCbCr conversion in hardware.
@@ -721,10 +757,18 @@ void destroySwapchain(Presenter* p)
 
 void renderLoop(Presenter* p)
 {
+    bool recreatePending = false;
     uint64_t lastPresentNs = 0;
     const uint64_t frameNs = (uint64_t)(1e9 / TARGET_HZ);
 
     while(p->running.load(std::memory_order_relaxed)) {
+        if(recreatePending) {
+            recreatePending = false;
+            vkDeviceWaitIdle(p->device);
+            destroySwapchain(p);
+            if(createSwapchain(p) != 0) break;
+            continue;
+        }
         // Wait until there is something to present.
         if(!p->dirty.exchange(false)) {
             std::this_thread::sleep_for(std::chrono::microseconds(500));
@@ -757,11 +801,11 @@ void renderLoop(Presenter* p)
         uint32_t imgIndex = 0;
         VkResult acq = vkAcquireNextImageKHR(p->device, p->swapchain, UINT64_MAX,
                                              p->semAcquire[slot], VK_NULL_HANDLE, &imgIndex);
-        if(acq == VK_ERROR_OUT_OF_DATE_KHR || acq == VK_SUBOPTIMAL_KHR) {
-            vkDeviceWaitIdle(p->device);
-            destroySwapchain(p);
-            if(createSwapchain(p) != 0) break;
-            continue;
+        // SUBOPTIMAL only means "this still presents but the ideal size changed". Recreating on
+        // it caused a swapchain rebuild per frame, so we only rebuild on OUT_OF_DATE.
+        if(acq == VK_ERROR_OUT_OF_DATE_KHR) {
+            recreatePending = true;
+            break;
         }
         if(acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
             PV_LOGW("vkAcquireNextImageKHR: %s", vkstr(acq));
@@ -813,9 +857,9 @@ void renderLoop(Presenter* p)
         vkCmdBindPipeline(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS, p->blit);
         vkCmdBindDescriptorSets(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeLayout,
                                 0, 1, &fCur->desc, 0, nullptr);
-        int mode = blend ? 1 : 0;
+        int pcvals[2] = { blend ? 1 : 0, p->rotation };
         vkCmdPushConstants(p->cmds[slot], p->pipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
-                           0, sizeof(int), &mode);
+                           0, sizeof(pcvals), pcvals);
         vkCmdDraw(p->cmds[slot], 3, 1, 0, 0);
         vkCmdEndRenderPass(p->cmds[slot]);
 
@@ -850,11 +894,9 @@ void renderLoop(Presenter* p)
         pi.pSwapchains = &p->swapchain;
         pi.pImageIndices = &imgIndex;
         VkResult pr = vkQueuePresentKHR(p->queue, &pi);
-        if(pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
-            vkDeviceWaitIdle(p->device);
-            destroySwapchain(p);
-            if(createSwapchain(p) != 0) break;
-            continue;
+        if(pr == VK_ERROR_OUT_OF_DATE_KHR) {
+            recreatePending = true;
+            break;
         }
 
         // Collect the GPU time from two frames ago (the fence has already passed for it).
