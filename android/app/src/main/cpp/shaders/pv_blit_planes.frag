@@ -16,6 +16,8 @@ layout(push_constant) uniform P {
     int flipY;      // non-zero flips vertically AFTER rotation
     int model;      // 2=BT.709 3=BT.601
     int range;      // 0=narrow 1=full
+    float sharpK;   // unsharp strength, 0 = off; same treatment as the synth blit so
+                    // sharpening can never create a sharp/soft cadence beat
 } pc;
 
 vec3 convert(vec2 uv, sampler2D yS, sampler2D uvS) {
@@ -66,6 +68,19 @@ void main() {
     } else if (pc.mode == 7) {
         // Raw chroma probe: what is actually stored in the UV plane, before any math.
         c = vec3(texture(uUV, uv).rg, 0.0);
+    }
+
+    // Light unsharp mask (PxPlay's picture edge is FSR's RCAS sharpening, not bitrate:
+    // it streams 3.0-3.8 Mbps). Runs on every displayed frame - real here, synth in
+    // pv_blit.frag with the same strength - so the two never differ in sharpness.
+    if (pc.sharpK > 0.0) {
+        vec2 px = vec2(1.0 / 1920.0, 1.0 / 1080.0);
+        vec3 blur = 0.25 * (convert(uv + vec2(px.x, 0.0), uY, uUV)
+                          + convert(uv - vec2(px.x, 0.0), uY, uUV)
+                          + convert(uv + vec2(0.0, px.y), uY, uUV)
+                          + convert(uv - vec2(0.0, px.y), uY, uUV));
+        vec3 detail = c - blur;
+        c += pc.sharpK * clamp(detail, -0.06, 0.06);
     }
     outColor = vec4(c, 1.0);
 }

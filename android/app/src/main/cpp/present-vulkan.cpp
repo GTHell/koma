@@ -703,7 +703,7 @@ int createDescriptorsAndPipeline(Presenter* p)
     VkPushConstantRange pcr{};
     pcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     pcr.offset = 0;
-    pcr.size = sizeof(int) * 3;   // { mode, rotation, flipY }
+    pcr.size = sizeof(int) * 3 + sizeof(float);   // { mode, rotation, flipY, sharpK }
 
     VkPipelineLayoutCreateInfo plci{};
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -717,7 +717,7 @@ int createDescriptorsAndPipeline(Presenter* p)
     VkPushConstantRange ppcr{};
     ppcr.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     ppcr.offset = 0;
-    ppcr.size = sizeof(int) * 5;
+    ppcr.size = sizeof(int) * 5 + sizeof(float);   // + sharpK
     VkPipelineLayoutCreateInfo pplci{};
     pplci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pplci.setLayoutCount = 1;
@@ -2178,7 +2178,17 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range, d
     // one-interval hold already pays for.
     if(alpha <= 0.0f) {
         if(propInt("debug.pv.fg", 2) == 1) {
-            alpha = 1.5f;
+            // EXTRAP: predict one half-interval AHEAD of the newest real, with the
+            // horizon paced to the same console-clock EMA as INTERP. At the nominal
+            // 33.34 ms cadence this is exactly the old 1.5; when the console runs
+            // long (measured encoder stalls to 65 ms), predict less far ahead instead
+            // of overshooting into a late real.
+            double dms = (ptsDms > 10.0 && ptsDms < 200.0) ? ptsDms : 33.34;
+            double ema = p->fgPaceEmaMs > 1.0 ? p->fgPaceEmaMs : 33.34;
+            ema += 0.15 * (dms - ema);
+            p->fgPaceEmaMs = ema;
+            alpha = (float)(1.0 + 16.67 / ema);
+            if(alpha > 1.8f) alpha = 1.8f;
         } else {
             // Held-midpoint, CONSOLE-CLOCK paced (PushFPS-style frame pacing repair).
             // The display grid is an even 33.34 ms, but the console encodes unevenly
@@ -2225,11 +2235,11 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range, d
     VkRect2D sc{ {0, 0}, rbi.renderArea.extent };
     vkCmdSetViewport(p->fgCmd, 0, 1, &vp);
     vkCmdSetScissor(p->fgCmd, 0, 1, &sc);
-    int pc[5] = { 0, 0, 0, model, range };
+    struct { int v[5]; float sharpK; } pc = { { 0, 0, 0, model, range }, 0.0f };
     vkCmdBindPipeline(p->fgCmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->fgBlitPlanes);
     vkCmdBindDescriptorSets(p->fgCmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeLayoutPlanes,
                             0, 1, &p->fgCopySets[ringSlot], 0, nullptr);
-    vkCmdPushConstants(p->fgCmd, p->pipeLayoutPlanes, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), pc);
+    vkCmdPushConstants(p->fgCmd, p->pipeLayoutPlanes, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
     vkCmdDraw(p->fgCmd, 3, 1, 0, 0);
     vkCmdEndRenderPass(p->fgCmd);
 
@@ -2772,9 +2782,10 @@ void renderLoop(Presenter* p)
             vkCmdBindPipeline(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS, p->blit);
             vkCmdBindDescriptorSets(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     p->pipeLayout, 0, 1, &p->fgPresentDesc, 0, nullptr);
-            int pcvals[3] = { 0, rot, fy ? 0 : 1 };
+            struct { int v[3]; float sharpK; } pcvals = { { 0, rot, fy ? 0 : 1 },
+                (float)propInt("debug.pv.sharp", 300) / 100.0f };
             vkCmdPushConstants(p->cmds[slot], p->pipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
-                               0, sizeof(pcvals), pcvals);
+                               0, sizeof(pcvals), &pcvals);
         } else
         // Manual YUV path wins for concrete 2-plane imports unless switched off at runtime:
         //   adb shell setprop debug.pv.planes 0    (use the driver's YCbCr sampler instead)
@@ -2802,19 +2813,21 @@ void renderLoop(Presenter* p)
             }
             int model = propInt("debug.pv.model", 2);                 // 2=BT.709 3=BT.601
             int range = propInt("debug.pv.range", 0) != 0 ? 1 : 0;   // 0=narrow 1=full
-            int pcvals[5] = { m, rot, fy, model, range };
+            struct { int v[5]; float sharpK; } pcvals = { { m, rot, fy, model, range },
+                (float)propInt("debug.pv.sharp", 300) / 100.0f };
             vkCmdBindPipeline(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS, p->blitPlanes);
             vkCmdBindDescriptorSets(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     p->pipeLayoutPlanes, 0, 1, &fCur->descP, 0, nullptr);
             vkCmdPushConstants(p->cmds[slot], p->pipeLayoutPlanes, VK_SHADER_STAGE_FRAGMENT_BIT,
-                               0, sizeof(pcvals), pcvals);
+                               0, sizeof(pcvals), &pcvals);
         } else {
             vkCmdBindPipeline(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS, p->blit);
             vkCmdBindDescriptorSets(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeLayout,
                                     0, 1, &fCur->desc, 0, nullptr);
-            int pcvals[3] = { m, rot, fy };
+            struct { int v[3]; float sharpK; } pcvals = { { m, rot, fy },
+                (float)propInt("debug.pv.sharp", 300) / 100.0f };
             vkCmdPushConstants(p->cmds[slot], p->pipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
-                               0, sizeof(pcvals), pcvals);
+                               0, sizeof(pcvals), &pcvals);
         }
         vkCmdDraw(p->cmds[slot], 3, 1, 0, 0);
 
