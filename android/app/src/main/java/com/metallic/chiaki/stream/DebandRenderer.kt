@@ -329,20 +329,20 @@ class DebandRenderer(
     private var aHashTexLoc = 0
     private val hashBuffer = java.nio.ByteBuffer.allocateDirect(4)
         .order(java.nio.ByteOrder.nativeOrder())
+
     /**
-     * Two pixel-buffer objects for the duplicate test.
+     * Duplicate-frame stripping.
      *
-     * `glReadPixels` straight into client memory is a full pipeline synchronisation: it blocks the
-     * render thread until every queued draw has completed. Doing that once per real frame at 30
-     * fps serialises the entire GL queue and is the reason frame generation felt like hundreds of
-     * milliseconds of lag rather than the ~33 ms that interpolation actually costs.
-     *
-     * Reading into a PBO is asynchronous. We write into one buffer and map the other, which holds
-     * the hash from the previous frame. The duplicate decision is therefore one frame late, which
-     * is harmless: it only decides whether an interpolation would have been worth running.
+     * It only pays off on static content (paused menus, load screens): the 8x8 hash costs a
+     * glReadPixels every real frame, and a readback is a pipeline synchronisation. On live
+     * gameplay every frame differs, so the readback buys nothing and stalls the render thread.
+     * Off by default; enable when testing static content.
      */
-    private val hashPbo = IntArray(2)
-    private var hashPboIndex = 0
+    var duplicateStrippingEnabled = false
+
+    /** Counts GL errors attributed to the hash readback, logged once per window. */
+    private var hashGlErrors = 0L
+
     private val lastHash = IntArray(4) { -1 }
     private val curHash = IntArray(4)
     private var frameIsDuplicate = false
@@ -473,16 +473,6 @@ class DebandRenderer(
             GLES30.glGenFramebuffers(1, hf)
             histFbo = hf.get(0)
 
-            // PBOs for the non-blocking duplicate readback (see hashPbo).
-            val pb = java.nio.IntBuffer.allocate(2)
-            GLES30.glGenBuffers(2, pb)
-            hashPbo[0] = pb.get(0); hashPbo[1] = pb.get(1)
-            for (b in hashPbo) {
-                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, b)
-                GLES30.glBufferData(
-                    GLES30.GL_PIXEL_PACK_BUFFER, 4, null, GLES30.GL_STREAM_READ)
-            }
-            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
             interpolator = when (frameGenMethod) {
                 // Both flow presets use the same shader; the config is what differs, and these
                 // numbers are the device-measured ones from the bench harness.
@@ -606,6 +596,12 @@ class DebandRenderer(
         bindQuad(aCopyPosLoc, aCopyTexLoc)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
+        // Duplicate detection is opt-in (see duplicateStrippingEnabled). The swap at the end of
+        // this function must ALWAYS run: histA holds the frame we go on to present, so skipping
+        // it is a black screen.
+        if (!duplicateStrippingEnabled) {
+            frameIsDuplicate = false
+        } else {
         // Coarse content hash of the frame we just captured, and duplicate decision.
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, hashFbo)
         GLES30.glViewport(0, 0, 1, 1)
@@ -615,35 +611,36 @@ class DebandRenderer(
         GLES30.glUniform1i(uHashTextureLoc, 0)
         bindQuad(aHashPosLoc, aHashTexLoc)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
-        // Async readback: submit this frame's 1x1 hash into the current PBO, then collect the
-        // hash submitted on the previous frame. No stall either way.
-        if (hashPbo[0] != 0) {
-            val readIdx = hashPboIndex
-            val fetchIdx = 1 - hashPboIndex
-            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, hashPbo[readIdx])
-            GLES30.glReadPixels(0, 0, 1, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
-            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
-
-            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, hashPbo[fetchIdx])
-            val ptr = GLES30.glMapBufferRange(
-                GLES30.GL_PIXEL_PACK_BUFFER, 0, 4, GLES30.GL_MAP_READ_BIT)
-            if (ptr != null) {
-                val m = (ptr as java.nio.ByteBuffer).order(java.nio.ByteOrder.nativeOrder())
-                for (c in 0 until 4) curHash[c] = m.get(c).toInt() and 0xFF
-                GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
-                // Strict equality of the 8x8 grid: a false positive would freeze a frame, a false
-                // negative only costs an interpolation that was already in the budget.
-                frameIsDuplicate = havePrev && curHash.contentEquals(lastHash)
-                if (frameIsDuplicate) statDup++ else {
-                    lastHash.fill(0); System.arraycopy(curHash, 0, lastHash, 0, 4)
-                }
-            } else {
-                GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
-                frameIsDuplicate = false
+        // Readback of the 1x1 hash.
+        //
+        // NOTE: Android's Java-side GLES20.glReadPixels rejects a null `pixels` argument with
+        // IllegalArgumentException("pixels == null"), so the usual desktop PBO trick (pass null
+        // to read into the bound PIXEL_PACK_BUFFER) is not available from Kotlin. Only the native
+        // glReadPixels accepts it. Reading 4 bytes into client memory costs one pipeline flush,
+        // measured cheap for a 1x1 region at the target frame rate, so take that until a
+        // native-side readback is wired up.
+        val errBefore = GLES30.glGetError()
+        GLES30.glReadPixels(0, 0, 1, 1, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, hashBuffer)
+        val errAfter = GLES30.glGetError()
+        if (errBefore != GLES30.GL_NO_ERROR || errAfter != GLES30.GL_NO_ERROR) {
+            hashGlErrors++
+            if (hashGlErrors == 1L || hashGlErrors % 300L == 0L) {
+                Log.w(TAG, "hash readback GL error: before=0x${Integer.toHexString(errBefore)} " +
+                    "after=0x${Integer.toHexString(errAfter)} (count=$hashGlErrors)")
             }
-            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
-            hashPboIndex = fetchIdx
         }
+        hashBuffer.rewind()
+        for (c in 0 until 4) curHash[c] = hashBuffer.get(c).toInt() and 0xFF
+        // Strict equality of the 8x8 grid: a false positive would freeze a frame, a false
+        // negative only costs an interpolation that was already in the budget.
+        frameIsDuplicate = havePrev && curHash.contentEquals(lastHash)
+        if (frameIsDuplicate) {
+            statDup++
+        } else {
+            lastHash.fill(0); System.arraycopy(curHash, 0, lastHash, 0, 4)
+        }
+        }
+
         // swap so next capture writes into the older slot
         val t = histA; histA = histB; histB = t
         havePrev = true
