@@ -32,6 +32,11 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 		// write and reset on the next read: the "setting does not save" symptom.
 		preferences.debandingEnabledKey -> preferences.debandingEnabled
 		preferences.vulkanPresentKey -> preferences.vulkanPresent
+		// New streaming toggles. This DataStore is an explicit allowlist: a key missing here
+		// flips in the UI, drops the write and resets on the next read ("setting does not save").
+		preferences.frameGenChaseKey -> preferences.frameGenChase
+		preferences.frameGenGridlockKey -> preferences.frameGenGridlock
+		preferences.onScreenControlsEnabledKey -> preferences.onScreenControlsEnabled
 		else -> defValue
 	}
 
@@ -46,6 +51,9 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 			preferences.buttonHapticEnabledKey -> preferences.buttonHapticEnabled = value
 			preferences.debandingEnabledKey -> preferences.debandingEnabled = value
 			preferences.vulkanPresentKey -> preferences.vulkanPresent = value
+			preferences.frameGenChaseKey -> preferences.frameGenChase = value
+			preferences.frameGenGridlockKey -> preferences.frameGenGridlock = value
+			preferences.onScreenControlsEnabledKey -> preferences.onScreenControlsEnabled = value
 		}
 	}
 
@@ -75,6 +83,7 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 		// Without these cases the ListPreference reads defValue, and putString() below drops the
 		// write silently, so a selection never reaches Preferences at all.
 		preferences.frameGenMethodKey -> preferences.frameGenMethod?.name ?: ""
+		preferences.frameGenSharpKey -> preferences.frameGenSharp.toString()
 		else -> defValue
 	}
 
@@ -100,6 +109,8 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 			}
 			preferences.debandQualityKey ->
 				preferences.debandQuality = value ?: return
+			preferences.frameGenSharpKey ->
+				preferences.frameGenSharp = value?.toIntOrNull() ?: return
 			preferences.frameGenMethodKey ->
 			{
 				// OFF is a valid selection (feature disabled), not a missing value, so it must be
