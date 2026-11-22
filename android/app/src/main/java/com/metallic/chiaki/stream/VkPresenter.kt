@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * API 26+ only (AHardwareBuffer + the Vulkan AHB import). Callers must fall back to the plain
  * SurfaceView path below that.
  */
-class VkPresenter(private val width: Int, private val height: Int) {
+class VkPresenter(private val width: Int, private val height: Int, private val fgMode: Int = 0) {
 
     companion object {
         private const val TAG = "VkPresenter"
@@ -58,6 +58,7 @@ class VkPresenter(private val width: Int, private val height: Int) {
     }
 
     private external fun nativeCreate(surface: Surface): Long
+    private external fun nativeSetFgMode(handle: Long, mode: Int)
     private external fun nativePublish(handle: Long, buffer: HardwareBuffer)
     private external fun nativeGpuUs(handle: Long): Double
     private external fun nativeStats(handle: Long): LongArray
@@ -138,6 +139,9 @@ class VkPresenter(private val width: Int, private val height: Int) {
             return null
         }
         handle = nativeHandle
+        // The app's frame-gen setting drives the presenter (0 = off, 1 = extrapolation);
+        // debug.pv.fg stays as a runtime override on top for bring-up.
+        nativeSetFgMode(handle, fgMode)
         reader = ir
         Log.i(TAG, "opened ${width}x${height}" + if (bufferSource) ", buffer-source" else ", producer surface ready")
         return if (bufferSource) null else ir!!.surface

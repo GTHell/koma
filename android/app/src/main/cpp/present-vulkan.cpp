@@ -212,6 +212,9 @@ struct Presenter {
     std::atomic<uint64_t> fgWLate{0};
     std::atomic<uint64_t> fgGmNs{0};
     std::atomic<uint64_t> fgGmN{0};
+    // Frame generation selected by the APP SETTING (0 = off, 1 = extrapolation), set from Kotlin
+    // at open(). The debug.pv.fg prop overrides this for bring-up only.
+    std::atomic<int> fgAppMode{0};
     int fgPairsDone = 0;
 
     // FG resources (see fgInit).
@@ -2080,6 +2083,23 @@ void fgSubmitWait(Presenter* p)
     vkWaitForFences(p->device, 1, &p->fgFence, VK_TRUE, UINT64_MAX);
 }
 
+// Submit the synth segment WITHOUT blocking the worker. Every FG command buffer and the
+// present blit share one queue, so the GPU executes them in submission order: the blit that
+// samples fgOut always runs after the synth that wrote it, and the compute->fragment barrier
+// in the render loop orders the memory. The fence is waited at the NEXT pair's entry, which
+// happens ~33 ms later with the GPU long idle - the wait leaves the 16.7 ms slot budget.
+void fgSubmitAsync(Presenter* p)
+{
+    vkEndCommandBuffer(p->fgCmd);
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &p->fgCmd;
+    vkResetFences(p->device, 1, &p->fgFence);
+    std::lock_guard<std::mutex> lk(p->queueMtx);
+    if(vkQueueSubmit(p->queue, 1, &si, p->fgFence) != VK_SUCCESS) PV_LOGE("fg submit failed");
+}
+
 // Process one consumed pair on the WORKER thread: copy the newest ring slot into
 // fgColor[seq % 3] (unrotated — rotation is a present-side concern), and when a previous copy
 // exists run the flow chain for (prev, curr) and synthesize the in-between frame at `alpha`.
@@ -2088,6 +2108,9 @@ void fgSubmitWait(Presenter* p)
 void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range)
 {
     const uint64_t wT0Ns = pvNowNs();
+    // Wait the PREVIOUS pair's async synth fence here: ~33 ms after that submit, the GPU is
+    // long idle, so the tail wait costs nothing while keeping single-fence reuse valid.
+    if(seq > 1) vkWaitForFences(p->device, 1, &p->fgFence, VK_TRUE, UINT64_MAX);
     const int curr = (int)(seq % 3);
     const int prevSlot = (int)((seq + 2) % 3);   // (seq - 1) mod 3
     const bool havePrev = seq > 1;
@@ -2211,7 +2234,11 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range)
     }
     fgDispatch(p, p->fgCmd, 6, p->fgSets[14],
                (p->fgOut.w + 15) / 16, (p->fgOut.h + 15) / 16);
-    fgSubmitWait(p);
+    // Synchronous only when a dump is armed (the readback needs the flow images settled);
+    // otherwise submit-and-return: queue order + the blit's barrier make the wait redundant on
+    // the critical path, and the fence is reaped at the next pair's entry.
+    if(propInt("debug.pv.fgdump", 0) != 0) fgSubmitWait(p);
+    else fgSubmitAsync(p);
 
     // Edge-triggered dump (debug.pv.fgdump): each NEW prop value dumps the CURRENT pair, so
     // dumps can be taken mid-motion from adb while the stream keeps running.
@@ -2371,6 +2398,9 @@ void renderLoop(Presenter* p)
     int fgLastSlot = -2;      // yuvNewest seen by the previous iteration (new-frame detection)
     uint64_t rateMarkNs = 0;
     uint64_t ratePrevPresented = 0, ratePrevSynth = 0, ratePrevDecode = 0;
+    // Absolute 60 Hz grid the presents are anchored to (fgActive only). Zero = re-anchor on the
+    // next successful present.
+    uint64_t gridNextNs = 0;
     // HUD 1-second window counters.
     uint64_t hudMarkNs = 0;
     int hudR = 0, hudS = 0, hudD = 0;
@@ -2396,15 +2426,28 @@ void renderLoop(Presenter* p)
             if(createSwapchain(p) != 0) break;
             continue;
         }
-        int fgMode = propInt("debug.pv.fg", 0);
+        // Frame generation: the app setting is the source of truth; debug.pv.fg (unset here in
+        // normal use) only overrides during bring-up.
+        int fgMode = propInt("debug.pv.fg", p->fgAppMode.load(std::memory_order_relaxed));
         // Frame generation fills the swapchain slots BETWEEN decodes, so the loop must wake on
         // the 60 Hz clock, not only on new frames. Everything else stays decode-driven.
         const bool fgActive = fgMode != 0 && p->srcMode != 0 && p->fgOutReady.load() > 0;
         uint64_t nowNs = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-        if(fgActive && lastPresentNs && nowNs - lastPresentNs < frameNs - 200000) {
-            std::this_thread::sleep_for(std::chrono::microseconds(500));
-            continue;
+        // Grid-anchored pacing. Spacing measured from the last present DRIFTS: any late present
+        // (worker stall, queue wait) shifts every following slot and the eye reads the beats as
+        // judder. Anchoring to a fixed 16.67 ms grid keeps every frame on its vblank; the
+        // resync clause handles a stall that jumped the grid by a whole slot.
+        if(fgActive && lastPresentNs) {
+            if(!gridNextNs) gridNextNs = lastPresentNs + frameNs;
+            if(nowNs < gridNextNs - 200000) {
+                std::this_thread::sleep_for(std::chrono::microseconds(500));
+                continue;
+            }
+            gridNextNs += frameNs;
+            if(nowNs > gridNextNs + frameNs) gridNextNs = nowNs + frameNs;
+        } else if(!fgActive) {
+            gridNextNs = 0;
         }
         // Wait until there is something to present.
         if(!p->dirty.exchange(false)) {
@@ -2892,6 +2935,17 @@ Java_com_metallic_chiaki_stream_VkPresenter_nativeCreate(JNIEnv* env, jobject, j
     p->renderThread = std::thread(renderLoop, p);
     PV_LOGI("presenter ready %ux%u", p->extent.width, p->extent.height);
     return (jlong)(uintptr_t)p;
+}
+
+// The app's frame-generation setting (0 = off, 1 = extrapolation). Called once at open();
+// the render loop re-reads it every iteration, so it also serves any future live toggle.
+JNIEXPORT void JNICALL
+Java_com_metallic_chiaki_stream_VkPresenter_nativeSetFgMode(JNIEnv*, jobject, jlong handle, jint mode)
+{
+    auto* p = (Presenter*)(uintptr_t)handle;
+    if(!p) return;
+    p->fgAppMode.store((int)mode, std::memory_order_relaxed);
+    PV_LOGI("frame gen mode from app: %d", (int)mode);
 }
 
 // Called from the decode thread for every decoded frame. Never blocks, never touches pixels.

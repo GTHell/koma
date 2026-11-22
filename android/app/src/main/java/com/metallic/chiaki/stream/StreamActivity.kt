@@ -202,8 +202,11 @@ class StreamActivity : AppCompatActivity()
 		//    AHardwareBuffer is unavailable.
 		// 3. Plain SurfaceView: upstream behaviour, decoder renders straight to the window.
 		// ------------------------------------------------------------------------------------
-		val wantGl = prefs.debandingEnabled || prefs.frameGenEnabled
-		val useVulkan = prefs.vulkanPresent && !wantGl && VkPresenter.supported
+		// Frame generation now lives INSIDE the Vulkan presenter (in-presenter optical flow),
+		// so frameGenEnabled selects it instead of diverting to the GLES interpose - the GLES
+		// path never dispatched and read as plain 30 fps. Deband stays on the GLES renderer.
+		val wantGl = prefs.debandingEnabled
+		val useVulkan = (prefs.vulkanPresent || prefs.frameGenEnabled) && !wantGl && VkPresenter.supported
 
 		if(useVulkan)
 		{
@@ -211,7 +214,14 @@ class StreamActivity : AppCompatActivity()
 			binding.surfaceView.isVisible = true
 			binding.debandSurfaceView.isVisible = false
 
-			val presenter = VkPresenter(profile.width, profile.height)
+			// Presenter frame-gen mode from the app setting: EXTRAP = 1 (present real immediately,
+			// forward extrapolation - PxPlay-style), INTERP = 2 (early midpoint), OFF = 0.
+			val presenter = VkPresenter(profile.width, profile.height,
+					when(prefs.frameGenMethod) {
+						com.metallic.chiaki.stream.FrameGenMethod.EXTRAP -> 1
+						com.metallic.chiaki.stream.FrameGenMethod.INTERP -> 2
+						else -> 0
+					})
 			vkPresenter = presenter
 
 			binding.surfaceView.holder.addCallback(object : android.view.SurfaceHolder.Callback {
