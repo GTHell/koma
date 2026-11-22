@@ -163,7 +163,11 @@ void main() {
     // the residual is genuinely small, cross-fade everything else. Blur-on-uncertainty
     // is the safe failure; melt is not.
     float photoErr   = min(eA, eB);
-    float photoTrust = 1.0 - smoothstep(0.04, 0.18, photoErr);
+    // Gate widened for the corrected flow scale: with vectors at full magnitude the old
+    // (0.04, 0.18) band rejected nearly every warp and snapped the whole frame to a copy of
+    // curr - measured 96.7% of displayed pairs near-identical, the "still 30 fps" signature.
+    // With the L1 solve the warps carry real sub-4px accuracy, so real motion passes.
+    float photoTrust = 1.0 - smoothstep(0.10, 0.32, photoErr);
     float trust = clamp(consist, 0.0, 1.0) * photoTrust;
     trust *= smoothstep(0.0, epsilon, Wsum);      // both-unreliable -> 0
 
