@@ -214,6 +214,13 @@ struct Presenter {
     bool fgReady = false;
     std::atomic<uint64_t> fgOutReady{0};  // seq of the newest CPU-confirmed synthetic frame
     uint64_t fgLastShown = 0;             // render-loop side: last presented synth seq
+    // Rubber-instead-of-drop (PxPlay behaviour): when a synth slot is presented and no new
+    // real has arrived, the present loop asks the worker to extrapolate the SAME pair one
+    // further display interval out. Starved slots then show fresh warped content instead of
+    // a repeat, and the panel never falls back to a 30 Hz beat.
+    std::atomic<int> fgChaseReq{0};       // pending chase requests (present -> worker)
+    double fgLastAlpha = 1.5;             // compose alpha of the last consumed pair
+    double fgLastEmaMs = 33.34;           // console-clock EMA the pair was paced against
     // Worker-side diagnostics: wall time per synth pair (submit round trips + CPU GM solve
     // included), how many missed the 16.7 ms present slot, and the CPU GM solve cost.
     std::atomic<uint64_t> fgWN{0};
@@ -2207,6 +2214,8 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range, d
             if(alpha > 0.80f) alpha = 0.80f;
         }
     }
+    p->fgLastAlpha = alpha;
+    p->fgLastEmaMs = (p->fgPaceEmaMs > 1.0 ? p->fgPaceEmaMs : 33.34);
 
     // Pair roles rotate: refresh the descriptors that name the fgColor slots.
     fgWriteImg(p, p->fgSets[0], 32, p->fgColor[prevSlot].view, false);
@@ -2475,11 +2484,41 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range, d
     p->fgOutReady.store(seq, std::memory_order_release);
 }
 
+// Chase (rubber-instead-of-drop): re-run ONLY the compose from the last consumed pair's
+// images, flow and select map, one further display interval ahead. The pair submit is
+// fence-confirmed by the time the present loop shows its synth, so waiting fgFence here is
+// instant; the request arrives with a full display interval of lead time, and the compose
+// alone is ~2 ms GPU. A starved slot then presents fresh (warped) content instead of a
+// repeat - the panel never falls back to a 30 Hz beat while a real frame is late.
+void fgRunChase(Presenter* p, int k)
+{
+    vkWaitForFences(p->device, 1, &p->fgFence, VK_TRUE, UINT64_MAX);
+    const double step = 16.67 / p->fgLastEmaMs;
+    float alpha = (float)(p->fgLastAlpha + step * (double)k);
+    if(alpha > 3.0f) alpha = 3.0f;
+    // SynthU (bytes 48..): flowScale, alpha, then the pair block's remaining fields.
+    {
+        float fs = (float)propInt("debug.pv.fgfs", 100) / 100.0f;
+        float su[12] = { fs, alpha, 6.0f, 0.35f, 0.05f, 1.0f, 0.f, 0.f, 1e6f, 0.f, -1.f, 0.f };
+        memcpy(p->fgUboMap + 48, su, sizeof(su));
+    }
+    vkResetCommandBuffer(p->fgCmd, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    if(vkBeginCommandBuffer(p->fgCmd, &bi) != VK_SUCCESS) return;
+    fgDispatch(p, p->fgCmd, 6, p->fgSets[14],
+               (p->fgOut.w + 15) / 16, (p->fgOut.h + 15) / 16);
+    fgSubmitAsync(p);
+    p->fgOutReady.store(p->fgOutReady.load(std::memory_order_acquire) + 1,
+                        std::memory_order_release);
+}
+
 // Worker: consumes the newest pending pair (stale ones are skipped — the chain always runs on
 // adjacent consumed frames, so a skipped decode costs one synth opportunity, nothing more).
 void fgThreadFunc(Presenter* p)
 {
     uint64_t consumed = 0;    // pairs this thread has taken (drives fgColor triple-buffer roles)
+    uint64_t lastSeq = 0;     // pending seq already consumed (chase-only wakes repeat it)
     while(true) {
         Presenter::FgPair pair{};
         {
@@ -2489,13 +2528,21 @@ void fgThreadFunc(Presenter* p)
             pair = p->fgPending;
             p->fgWake = false;
         }
-        if(p->fgBroken || !p->fgReady) continue;
-        consumed++;
-        p->fgThreadPairs++;
-        if(p->fgThreadPairs < 3)
-            PV_LOGI("fg pair: seq=%llu slot=%d model=%d range=%d",
-                    (unsigned long long)pair.seq, pair.ringSlot, pair.model, pair.range);
-        fgRunPair(p, consumed, pair.ringSlot, pair.model, pair.range, pair.ptsDms);
+        if(p->fgBroken || !p->fgReady) { p->fgChaseReq.store(0); continue; }
+        if(pair.seq != lastSeq) {
+            lastSeq = pair.seq;
+            consumed++;
+            p->fgThreadPairs++;
+            if(p->fgThreadPairs < 3)
+                PV_LOGI("fg pair: seq=%llu slot=%d model=%d range=%d",
+                        (unsigned long long)pair.seq, pair.ringSlot, pair.model, pair.range);
+            fgRunPair(p, consumed, pair.ringSlot, pair.model, pair.range, pair.ptsDms);
+        }
+        // Rubber instead of drop: drain starved-slot requests (bounded; a long console
+        // stall would otherwise pile requests faster than slots exist).
+        int chase = p->fgChaseReq.exchange(0, std::memory_order_acq_rel);
+        for(int k = 0; k < chase && k < 4; k++)
+            fgRunChase(p, k + 1);
     }
 }
 
@@ -2836,6 +2883,18 @@ void renderLoop(Presenter* p)
             hudR += haveNew ? 1 : 0;
             hudS += synthPresent ? 1 : 0;
             hudD += (haveNew || synthPresent) ? 0 : 1;
+            // Rubber instead of drop: a slot presented without a new real asks the worker
+            // to extrapolate the current pair one further interval out, so the NEXT slot
+            // gets fresh warped content instead of a repeat. PxPlay's constant-60Hz feel
+            // under console stalls is exactly this trade (warp over 30Hz beat).
+            if(fgMode != 0 && p->fgReady && !haveNew && !p->fgBroken && p->srcMode != 0 && propInt("debug.pv.chase", 1) != 0) {
+                {
+                    std::lock_guard<std::mutex> lk(p->fgMtx);
+                    p->fgChaseReq.fetch_add(1);
+                    p->fgWake = true;
+                }
+                p->fgCv.notify_one();
+            }
             hudGpuAcc += p->lastGpuUs.load();
             if(lastPresentNs - hudMarkNs >= 1000000000ull) {
                 double secs = hudMarkNs ? (double)(lastPresentNs - hudMarkNs) / 1e9 : 1.0;
