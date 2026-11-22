@@ -2145,7 +2145,11 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range)
     const bool havePrev = seq > 1;
     const bool gmOn = propInt("debug.pv.gm", 1) != 0;
     float alpha = (float)propInt("debug.pv.fgalpha", 0) / 1000.0f;
-    if(alpha <= 0.0f) alpha = (propInt("debug.pv.fg", 2) == 1) ? 1.5f : 0.35f;
+    // Mode 1 = forward extrapolation (alpha 1.5, zero added latency). Mode 2 = held-midpoint
+    // (PxPlay-style): with the newest real reserved for the next R-slot, even spacing demands
+    // the EXACT midpoint 0.5 - the early-midpoint 0.35 existed to shave latency that the
+    // one-interval hold already pays for.
+    if(alpha <= 0.0f) alpha = (propInt("debug.pv.fg", 2) == 1) ? 1.5f : 0.5f;
 
     // Pair roles rotate: refresh the descriptors that name the fgColor slots.
     fgWriteImg(p, p->fgSets[0], 32, p->fgColor[prevSlot].view, false);
@@ -2526,6 +2530,19 @@ void renderLoop(Presenter* p)
             fgLastSlot = p->yuvNewest;
             fCur = &p->yuvRing[p->yuvNewest];
             fPrev = &p->yuvRing[p->yuvPrev >= 0 ? p->yuvPrev : p->yuvNewest];
+            // HELD-MIDPOINT schedule (PxPlay-style, mode 2): the newest decoded frame is
+            // RESERVED for the next R-slot, so every generated frame is anchored BETWEEN two
+            // received frames - the only 30->60 layout with mathematically even steps:
+            //   N@+1 interval, mid(N,N+1), N+1@+1 interval, mid(N+1,N+2), N+2@+1 interval
+            // all 16.7 ms apart, positions 0, 0.5d, d, 1.5d, 2d. This R-slot therefore shows
+            // the frame that arrived one interval ago (fPrev). The worker still consumes the
+            // NEWEST pair - only the presented image changes. Mode 1 (extrapolate) presents
+            // the newest immediately as before.
+            if(fgMode == 2 && p->fgReady && p->yuvPrev >= 0) {
+                ImportedFrame* held = fCur;
+                fCur = fPrev;
+                fPrev = held;
+            }
         } else {
             AHardwareBuffer* cur = nullptr;
             AHardwareBuffer* prev = nullptr;
