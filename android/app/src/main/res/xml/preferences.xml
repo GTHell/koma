@@ -111,6 +111,32 @@
             app:entries="@array/frame_gen_method_entries"
             app:entryValues="@array/frame_gen_method_values"
             app:defaultValue="OFF"/>
+
+        <ListPreference
+            app:key="@string/preferences_frame_gen_sharp_key"
+            app:title="@string/preferences_frame_gen_sharp_title"
+            app:summary="@string/preferences_frame_gen_sharp_summary"
+            app:entries="@array/frame_gen_sharp_entries"
+            app:entryValues="@array/frame_gen_sharp_values"
+            app:defaultValue="300"/>
+
+        <SwitchPreference
+            app:key="@string/preferences_frame_gen_chase_key"
+            app:title="@string/preferences_frame_gen_chase_title"
+            app:summary="@string/preferences_frame_gen_chase_summary"
+            app:defaultValue="true"/>
+
+        <SwitchPreference
+            app:key="@string/preferences_frame_gen_gridlock_key"
+            app:title="@string/preferences_frame_gen_gridlock_title"
+            app:summary="@string/preferences_frame_gen_gridlock_summary"
+            app:defaultValue="false"/>
+
+        <SwitchPreference
+            app:key="@string/preferences_on_screen_controls_enabled_key"
+            app:title="Show on-screen touch controls"
+            app:summary="Draw the touch gamepad over the video. Turn off if you are using a physical controller and want a clean picture."
+            app:defaultValue="true"/>
     </PreferenceCategory>
 
     <PreferenceCategory

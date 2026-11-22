@@ -33,11 +33,16 @@ class StreamInput(val context: Context, val preferences: Preferences)
 			else -> {}
 		}
 
-		// prioritize motion controller's l2 and r2 over key
-		// (some controllers send only key, others both but key earlier than full press)
-		if(motionControllerState.l2State > 0U)
+		// ANALOG TRIGGERS: the analog axis always wins over the digital key path.
+		// Some controllers report a trigger BOTH as an axis and as KEYCODE_BUTTON_L2/R2; the
+		// key goes DOWN as soon as the physical trigger crosses its digital threshold and
+		// carries 255, and the ButtonView/touch path can also hold 255. Taking max() with that
+		// pinned the value at full speed for the rest of the squeeze (the 'trigger is 0 or 1'
+		// bug: half squeeze drove full throttle). The axis is authoritative whenever this
+		// frame HAS an axis sample for that trigger.
+		if(motionControllerState.l2State > 0U || motionControllerState.l2HasAxis)
 			controllerState.l2State = motionControllerState.l2State
-		if(motionControllerState.r2State > 0U)
+		if(motionControllerState.r2State > 0U || motionControllerState.r2HasAxis)
 			controllerState.r2State = motionControllerState.r2State
 
 		return controllerState or touchControllerState
@@ -183,8 +188,14 @@ class StreamInput(val context: Context, val preferences: Preferences)
 		motionControllerState.leftY = event.getAxisValue(MotionEvent.AXIS_Y).signedAxis()
 		motionControllerState.rightX = event.getAxisValue(MotionEvent.AXIS_Z).signedAxis()
 		motionControllerState.rightY = event.getAxisValue(MotionEvent.AXIS_RZ).signedAxis()
-		motionControllerState.l2State = event.getAxisValue(MotionEvent.AXIS_LTRIGGER).unsignedAxis()
-		motionControllerState.r2State = event.getAxisValue(MotionEvent.AXIS_RTRIGGER).unsignedAxis()
+		val l2Axis = event.getAxisValue(MotionEvent.AXIS_LTRIGGER)
+		val r2Axis = event.getAxisValue(MotionEvent.AXIS_RTRIGGER)
+		motionControllerState.l2State = l2Axis.unsignedAxis()
+		motionControllerState.r2State = r2Axis.unsignedAxis()
+		// A generic-motion event means this frame carries real axis samples for the triggers;
+		// from here on the analog value is authoritative over KEYCODE_BUTTON_L2/R2.
+		motionControllerState.l2HasAxis = true
+		motionControllerState.r2HasAxis = true
 		motionControllerState.buttons = motionControllerState.buttons.let {
 			val dpadX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
 			val dpadY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)

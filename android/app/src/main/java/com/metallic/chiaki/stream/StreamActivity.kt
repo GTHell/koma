@@ -221,7 +221,10 @@ class StreamActivity : AppCompatActivity()
 						com.metallic.chiaki.stream.FrameGenMethod.EXTRAP -> 1
 						com.metallic.chiaki.stream.FrameGenMethod.INTERP -> 2
 						else -> 0
-					})
+					},
+					tuningSharp = prefs.frameGenSharp,
+					tuningChase = if(prefs.frameGenChase) 1 else 0,
+					tuningGridlock = if(prefs.frameGenGridlock) 1 else 0)
 			vkPresenter = presenter
 
 			binding.surfaceView.holder.addCallback(object : android.view.SurfaceHolder.Callback {

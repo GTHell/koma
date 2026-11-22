@@ -177,6 +177,24 @@ class Preferences(context: Context)
 
 	val frameGenEnabledKey get() = resources.getString(R.string.preferences_frame_gen_method_key)
 
+	/** Sharpening strength x100 (0 off, 300 PxPlay-like). Applied to both real and synth. */
+	val frameGenSharpKey get() = resources.getString(R.string.preferences_frame_gen_sharp_key)
+	var frameGenSharp: Int
+		get() = sharedPreferences.getString(frameGenSharpKey, "300")?.toIntOrNull() ?: 300
+		set(value) { sharedPreferences.edit().putString(frameGenSharpKey, value.toString()).apply() }
+
+	/** Keep the panel at 60 Hz through console stalls (extrapolation mode only). */
+	val frameGenChaseKey get() = resources.getString(R.string.preferences_frame_gen_chase_key)
+	var frameGenChase: Boolean
+		get() = sharedPreferences.getBoolean(frameGenChaseKey, true)
+		set(value) { sharedPreferences.edit().putBoolean(frameGenChaseKey, value).apply() }
+
+	/** Debug: present reals on a fixed display phase (adds up to one interval of latency). */
+	val frameGenGridlockKey get() = resources.getString(R.string.preferences_frame_gen_gridlock_key)
+	var frameGenGridlock: Boolean
+		get() = sharedPreferences.getBoolean(frameGenGridlockKey, false)
+		set(value) { sharedPreferences.edit().putBoolean(frameGenGridlockKey, value).apply() }
+
 	/** True only when a method that actually interpolates is selected (OFF is not enabled). */
 	var frameGenEnabled: Boolean
 		get() = frameGenMethod?.enabled ?: false

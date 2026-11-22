@@ -195,6 +195,11 @@ struct Presenter {
     bool ringReady = false;
     int yuvNewest = -1, yuvPrev = -1;     // guarded by pubMutex
     uint64_t yuvPts[3] = {};               // codec PTS (us) per ring slot, same guard
+    uint64_t yuvInNs[3] = {};              // steady-clock ingest time per slot (latency probe)
+    // End-to-end latency of REAL frames: decode-arrival -> present submit. The eye's
+    // 'latency' is exactly this plus the display's own vblank wait.
+    double latSumMs = 0.0, latMaxMs = 0.0;
+    uint64_t latN = 0;
     // Console pacing telemetry: per-PAIR true pts delta, accumulated on the present
     // thread and logged/reset on the 5 s rate cadence. pts is the ENCODE timestamp,
     // so these deltas are the console's own frame pacing - network/decode jitter
@@ -219,6 +224,10 @@ struct Presenter {
     // further display interval out. Starved slots then show fresh warped content instead of
     // a repeat, and the panel never falls back to a 30 Hz beat.
     std::atomic<int> fgChaseReq{0};       // pending chase requests (present -> worker)
+    // App settings (settings screen), overridable per session by the debug props:
+    std::atomic<int> tuneSharp{300};      // unsharp strength x100
+    std::atomic<int> tuneChase{1};        // keep 60 Hz through console stalls
+    std::atomic<int> tuneGridlock{0};     // present reals on a fixed display phase
     double fgLastAlpha = 1.5;             // compose alpha of the last consumed pair
     double fgLastEmaMs = 33.34;           // console-clock EMA the pair was paced against
     // Worker-side diagnostics: wall time per synth pair (submit round trips + CPU GM solve
@@ -502,7 +511,13 @@ int createSwapchain(Presenter* p)
         PV_LOGI("swapchain chosen format=%d colorSpace=%d", (int)p->swapFormat, (int)cs);
     }
 
-    uint32_t imgCount = caps.minImageCount + 1;
+    // NO +1: minImageCount + 1 hands the compositor a spare image, which FIFO will happily
+    // queue a frame into - up to a full extra vblank of latency the user feels as input lag
+    // with no visual benefit (the loop already paces at 60). Latency budget check on device:
+    // decode->present submit is 0.3 ms, so queue depth is the whole remaining term.
+    // Override for A/B: adb shell setprop debug.pv.extraimg 1
+    uint32_t imgCount = (uint32_t)caps.minImageCount + (propInt("debug.pv.extraimg", 0) ? 1u : 0u);
+    if(imgCount < 2u) imgCount = 2u;
     if(caps.maxImageCount && imgCount > caps.maxImageCount) imgCount = caps.maxImageCount;
 
     // FIFO, always. MAILBOX was chosen for latency, but it made presentation a race between the
@@ -1400,6 +1415,8 @@ void publishYuvFrame(Presenter* p, const uint8_t* data, size_t size,
     {
         std::lock_guard<std::mutex> lk(p->pubMutex);
         p->yuvPts[slot] = (uint64_t)pts_us;
+        p->yuvInNs[slot] = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
         p->yuvPrev = cur >= 0 ? cur : slot;
         p->yuvNewest = slot;
         p->vidW = (uint32_t)w;
@@ -2640,15 +2657,27 @@ void renderLoop(Presenter* p)
         // (worker stall, queue wait) shifts every following slot and the eye reads the beats as
         // judder. Anchoring to a fixed 16.67 ms grid keeps every frame on its vblank; the
         // resync clause handles a stall that jumped the grid by a whole slot.
-        if(fgActive && lastPresentNs) {
+        // A decode that is already waiting must NEVER be held for the grid: the grid exists
+        // to time SYNTH slots between reals, not to delay reals. Holding reals to the grid
+        // and then letting FIFO wait for vblank was two queueing waits per frame - the
+        // 'tons of latency' regression. Peek for a pending decode first.
+        bool pendingDecode = false;
+        if(p->srcMode != 0) {
+            std::lock_guard<std::mutex> lk(p->pubMutex);
+            pendingDecode = p->yuvNewest >= 0 && p->yuvNewest != fgLastSlot;
+        } else {
+            AHardwareBuffer* nw = nullptr;
+            { std::lock_guard<std::mutex> lk(p->pubMutex); nw = p->newest; }
+            pendingDecode = nw != nullptr;   // AHB path: any fresh buffer counts as pending
+        }
+        if(fgActive && lastPresentNs && !pendingDecode) {
             if(!gridNextNs) gridNextNs = lastPresentNs + frameNs;
             if(nowNs < gridNextNs - 200000) {
-                std::this_thread::sleep_for(std::chrono::microseconds(500));
+                std::this_thread::sleep_for(std::chrono::microseconds(300));
                 continue;
             }
-            gridNextNs += frameNs;
-            if(nowNs > gridNextNs + frameNs) gridNextNs = nowNs + frameNs;
-        } else if(!fgActive) {
+            gridNextNs = nowNs + frameNs;
+        } else if(!fgActive || pendingDecode) {
             gridNextNs = 0;
         }
         // Wait until there is something to present.
@@ -2676,7 +2705,9 @@ void renderLoop(Presenter* p)
             // frame a real arrived just after an even slot waits <= one slot for its
             // phase - the same one-slot budget PxPlay spends for its dead-locked feel.
             // debug.pv.gridlock 0 restores present-on-arrival.
-            const bool gridlock = propInt("debug.pv.gridlock", 1) != 0;
+            // OFF by default: the mode-2 anchoring swap already pays the one-slot hold
+            // interpolation requires; a phase wait on top of it doubled latency.
+            const bool gridlock = propInt("debug.pv.gridlock", p->tuneGridlock.load()) != 0;
             evenSlot = ((gridSlotN & 1ull) == 0ull);
             gridSlotN++;
             if(!gridlock || evenSlot) {
@@ -2878,7 +2909,7 @@ void renderLoop(Presenter* p)
             vkCmdBindDescriptorSets(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     p->pipeLayout, 0, 1, &p->fgPresentDesc, 0, nullptr);
             struct { int v[3]; float sharpK; } pcvals = { { 0, rot, fy ? 0 : 1 },
-                (float)propInt("debug.pv.sharp", 300) / 100.0f };
+                (float)propInt("debug.pv.sharp", p->tuneSharp.load()) / 100.0f };
             vkCmdPushConstants(p->cmds[slot], p->pipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(pcvals), &pcvals);
         } else
@@ -2909,7 +2940,7 @@ void renderLoop(Presenter* p)
             int model = propInt("debug.pv.model", 2);                 // 2=BT.709 3=BT.601
             int range = propInt("debug.pv.range", 0) != 0 ? 1 : 0;   // 0=narrow 1=full
             struct { int v[5]; float sharpK; } pcvals = { { m, rot, fy, model, range },
-                (float)propInt("debug.pv.sharp", 300) / 100.0f };
+                (float)propInt("debug.pv.sharp", p->tuneSharp.load()) / 100.0f };
             vkCmdBindPipeline(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS, p->blitPlanes);
             vkCmdBindDescriptorSets(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS,
                                     p->pipeLayoutPlanes, 0, 1, &fCur->descP, 0, nullptr);
@@ -2920,7 +2951,7 @@ void renderLoop(Presenter* p)
             vkCmdBindDescriptorSets(p->cmds[slot], VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeLayout,
                                     0, 1, &fCur->desc, 0, nullptr);
             struct { int v[3]; float sharpK; } pcvals = { { m, rot, fy },
-                (float)propInt("debug.pv.sharp", 300) / 100.0f };
+                (float)propInt("debug.pv.sharp", p->tuneSharp.load()) / 100.0f };
             vkCmdPushConstants(p->cmds[slot], p->pipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(pcvals), &pcvals);
         }
@@ -2929,14 +2960,31 @@ void renderLoop(Presenter* p)
         // Present-cadence HUD: per-second text update + draw, top-left over the video.
         if(p->hudPipe && p->hudMap) {
             hudR += haveNew ? 1 : 0;
+            if(haveNew && p->srcMode != 0) {
+                int rs3 = -1;
+                uint64_t inNs = 0;
+                {
+                    std::lock_guard<std::mutex> lk(p->pubMutex);
+                    rs3 = p->yuvNewest;
+                    if(rs3 >= 0) inNs = p->yuvInNs[rs3];
+                }
+                if(inNs && lastPresentNs > inNs) {
+                    double ms = (double)(lastPresentNs - inNs) / 1e6;
+                    if(ms < 500.0) {
+                        p->latSumMs += ms;
+                        p->latN++;
+                        if(ms > p->latMaxMs) p->latMaxMs = ms;
+                    }
+                }
+            }
             hudS += synthPresent ? 1 : 0;
             hudD += (haveNew || synthPresent) ? 0 : 1;
             // Rubber instead of drop: a slot presented without a new real asks the worker
             // to extrapolate the current pair one further interval out, so the NEXT slot
             // gets fresh warped content instead of a repeat. PxPlay's constant-60Hz feel
             // under console stalls is exactly this trade (warp over 30Hz beat).
-            if(fgMode != 0 && p->fgReady && !p->fgBroken && p->srcMode != 0
-               && propInt("debug.pv.chase", 1) != 0
+            if(fgMode == 1 && p->fgReady && !p->fgBroken && p->srcMode != 0
+               && propInt("debug.pv.chase", p->tuneChase.load()) != 0
                && ((!haveNew && evenSlot) || !synthPresent)) {
                 {
                     std::lock_guard<std::mutex> lk(p->fgMtx);
@@ -3053,6 +3101,13 @@ void renderLoop(Presenter* p)
             p->paceN = 0; p->paceBad = 0; p->paceSum = 0.0; p->paceSq = 0.0;
             p->paceMin = 1e9; p->paceMax = 0.0;
             memset(p->paceHist, 0, sizeof(p->paceHist));
+            if(p->latN) {
+                PV_LOGI("latency: decode->present avg=%.1fms max=%.1fms n=%llu (adds the "
+                        "display's own <=16.7ms vblank wait)",
+                        p->latSumMs / (double)p->latN, p->latMaxMs,
+                        (unsigned long long)p->latN);
+                p->latSumMs = 0.0; p->latMaxMs = 0.0; p->latN = 0;
+            }
             PV_LOGI("rate: present=%.1f/s (synth %.1f/s) decode=%.1f/s",
                     (double)(pr - ratePrevPresented) / dt,
                     (double)(sy - ratePrevSynth) / dt,
@@ -3247,6 +3302,20 @@ Java_com_metallic_chiaki_stream_VkPresenter_nativeSetFgMode(JNIEnv*, jobject, jl
     if(!p) return;
     p->fgAppMode.store((int)mode, std::memory_order_relaxed);
     PV_LOGI("frame gen mode from app: %d", (int)mode);
+}
+
+// App settings -> presenter tuning (sharpening x100, chase on/off, grid-lock on/off).
+// These used to be debug props only; the settings screen now owns them, and the props
+// remain as per-session overrides for bring-up.
+JNIEXPORT void JNICALL
+Java_com_metallic_chiaki_stream_VkPresenter_nativeSetTuning(JNIEnv*, jobject, jlong handle,
+                                                           jint sharp, jint chase, jint gridlock)
+{
+    auto* p = (Presenter*)(uintptr_t)handle;
+    if(!p) return;
+    p->tuneSharp.store(sharp > 0 ? sharp : 0);
+    p->tuneChase.store(chase != 0 ? 1 : 0);
+    p->tuneGridlock.store(gridlock != 0 ? 1 : 0);
 }
 
 // Called from the decode thread for every decoded frame. Never blocks, never touches pixels.

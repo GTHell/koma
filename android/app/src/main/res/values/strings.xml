@@ -146,4 +146,13 @@
     <string name="preferences_frame_gen_method_off">Off — no frame generation, lowest latency</string>
     <string name="preferences_frame_gen_method_interp">Interpolate 2x — alpha 0.35, earlier than midpoint</string>
     <string name="preferences_frame_gen_method_extrap">Extrapolate 2x — zero hold, projects forward</string>
+    <string name="preferences_frame_gen_sharp_key">stream_frame_gen_sharp</string>
+    <string name="preferences_frame_gen_sharp_title">Picture sharpening</string>
+    <string name="preferences_frame_gen_sharp_summary">Unsharp mask applied identically to real and generated frames in the final blit, so sharpness can never beat against the frame cadence. 0 = off; 300 matches the sharpening PxPlay gets from FSR.</string>
+    <string name="preferences_frame_gen_chase_key">stream_frame_gen_chase</string>
+    <string name="preferences_frame_gen_chase_title">Hold 60 Hz through console stalls</string>
+    <string name="preferences_frame_gen_chase_summary">When the console sends a frame late, extrapolate the current pair one more display interval instead of repeating a frame. Keeps the panel at a constant 60 Hz at the cost of a brief rubber-band warp — the same trade PxPlay makes. Extrapolation mode only.</string>
+    <string name="preferences_frame_gen_gridlock_key">stream_frame_gen_gridlock</string>
+    <string name="preferences_frame_gen_gridlock_title">Lock reals to the display grid (debug)</string>
+    <string name="preferences_frame_gen_gridlock_summary">Presents each real frame on its own fixed 33.3 ms phase instead of on arrival, absorbing console jitter. Adds up to one display interval of latency — leave OFF unless testing.</string>
 </resources>

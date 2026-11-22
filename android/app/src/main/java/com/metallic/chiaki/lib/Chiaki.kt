@@ -162,6 +162,11 @@ data class ControllerState constructor(
 	var buttons: UInt = 0U,
 	var l2State: UByte = 0U,
 	var r2State: UByte = 0U,
+	// Set when the controller delivered an analog axis sample for that trigger. While set,
+	// the axis is authoritative and the digital key path (KEYCODE_BUTTON_L2/R2) cannot
+	// raise the value - that merge is what pinned half-squeezes to full throttle.
+	var l2HasAxis: Boolean = false,
+	var r2HasAxis: Boolean = false,
 	var leftX: Short = 0,
 	var leftY: Short = 0,
 	var rightX: Short = 0,
@@ -203,13 +208,20 @@ data class ControllerState constructor(
 
 	infix fun or(o: ControllerState) = ControllerState(
 		buttons = buttons or o.buttons,
-		l2State = maxOf(l2State, o.l2State),
-		r2State = maxOf(r2State, o.r2State),
+		// ANALOG TRIGGERS: when either side has an axis sample, the analog value wins outright
+		// instead of max()-ing against the digital 255 the key path writes on its threshold
+		// press. maxOf here was what turned a half squeeze into full throttle.
+		l2State = if(l2HasAxis || o.l2HasAxis) (if(l2HasAxis) l2State else o.l2State)
+		          else maxOf(l2State, o.l2State),
+		r2State = if(r2HasAxis || o.r2HasAxis) (if(r2HasAxis) r2State else o.r2State)
+		          else maxOf(r2State, o.r2State),
 		leftX = maxAbs(leftX, o.leftX),
 		leftY = maxAbs(leftY, o.leftY),
 		rightX = maxAbs(rightX, o.rightX),
 		rightY = maxAbs(rightY, o.rightY),
 		touches = touches.zip(o.touches) { a, b -> if(a.id >= 0) a else b }.toTypedArray(),
+		l2HasAxis = l2HasAxis || o.l2HasAxis,
+		r2HasAxis = r2HasAxis || o.r2HasAxis,
 		gyroX = gyroX,
 		gyroY = gyroY,
 		gyroZ = gyroZ,

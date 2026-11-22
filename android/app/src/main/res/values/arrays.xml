@@ -24,4 +24,16 @@
         <item>INTERP</item>
         <item>EXTRAP</item>
     </string-array>
+    <string-array name="frame_gen_sharp_entries">
+        <item>Off</item>
+        <item>Light (150)</item>
+        <item>Medium (300) — PxPlay-like</item>
+        <item>Strong (500)</item>
+    </string-array>
+    <string-array name="frame_gen_sharp_values">
+        <item>0</item>
+        <item>150</item>
+        <item>300</item>
+        <item>500</item>
+    </string-array>
 </resources>
