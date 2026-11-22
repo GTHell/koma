@@ -1749,6 +1749,23 @@ int fgInit(Presenter* p, uint32_t w, uint32_t h)
         vkBindBufferMemory(p->device, p->fgUbo, p->fgUboMem, 0);
         PV_TRY(vkMapMemory(p->device, p->fgUboMem, 0, VK_WHOLE_SIZE, 0, (void**)&p->fgUboMap));
         memset(p->fgUboMap, 0, 256);
+        // The flow shader converts its winning displacement with exp2(level) and converts its
+        // predictor with exp2(-level). The L3 solve pass must therefore see level=3 and the L2
+        // pass level=2. These slots were NEVER written: both passes read the memset zeros as
+        // level=0, so every stored flow vector came out 8x (L3) / 4x (L2) too small - measured
+        // ~1 px mean flow during heavy pans, where the true motion is ~8-15 px. GM carried the
+        // global pan, but all local/parallax motion warped almost not at all: the generator read
+        // as 30 fps on everything with scene-relative motion.
+        {
+            const float fsUnused = 0.0f;   // of3_flow's flowScale is layout parity only
+            uint32_t lvl;
+            lvl = 3;
+            memcpy(p->fgUboMap + 0, &fsUnused, 4);
+            memcpy(p->fgUboMap + 4, &lvl, 4);         // set 11 (L3 solve), UBO range [0,16)
+            lvl = 2;
+            memcpy(p->fgUboMap + 16, &fsUnused, 4);
+            memcpy(p->fgUboMap + 20, &lvl, 4);        // set 12 (L2 solve), UBO range [16,32)
+        }
     }
     {
         VkBufferCreateInfo bci{};

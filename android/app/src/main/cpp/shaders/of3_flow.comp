@@ -90,10 +90,11 @@ void main() {
     //
     // parabola vertex delta = 0.5 * (s_minus - s_plus) / (s_minus - 2*s_center + s_plus)
     // clamped to +-0.5 so a degenerate fit can't push us out of the winning cell.
-    // Only applied at the finest level (level==0) since coarser levels get
-    // rescaled and would amplify sub-texel noise. Guarded on non-degenerate
-    // denominator.
-    if (level == 0u) {
+    // ANDROID PORT: this pipeline's finest SOLVED level is 2 (the reference solves down to
+    // level 0), so the refinement fires at level<=2; the L3 pass keeps integer matching for
+    // range. Without this the sub-pixel fit would be dead code and slow pans quantize to
+    // whole 4-px steps.
+    if (level <= 2u) {
         float sadC = bestSad; // note: includes the smoothness bias; delta ratio cancels
         float sadXm = 0.0, sadXp = 0.0, sadYm = 0.0, sadYp = 0.0;
         for (int by = -BR; by <= BR; ++by) {
