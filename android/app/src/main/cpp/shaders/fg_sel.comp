@@ -1,0 +1,109 @@
+#version 450
+// ─────────────────────────────────────────────────────────────────────────────
+// fg_sel — per-pixel vector selection at half resolution (RP6-framegen scheme).
+//
+// Replaces the scalar photometric-trust blending in wfg_synth, which measured as
+// content collapse (96.7% of displayed pairs near-identical, k IQR 0.33-2.39 vs
+// PxPlay's k=0.999 / 96.6% at midpoint). RP6-framegen (MIT) composes sharp
+// intermediate frames from COARSE block vectors by SELECTING, per pixel, one
+// candidate vector whose two ends match best in luma — a hard selection, not a
+// weighted blend — and then a single clean bidirectional sample in compose.
+// PxPlay's own generator uses the same scheme (finest solve level = 1/4 res).
+//
+// Candidates (all in F01 prev->cur convention, full-res px):
+//   fwd field at this texel, bwd field at this texel (negated F10), zero,
+//   fwd at the prev-projection pf and 4 neighbours, bwd at the cur-projection
+//   pb and 4 neighbours. Neighbour reach = ±4 half-res texels (±8 full-res px),
+//   enough to pull a valid vector across an occlusion edge.
+// A candidate's cost = mean per-tap luma diff of a 2x2 tap pair centred on each
+// end of the vector (RP6 uses the hardware 4x4 textureBlockMatchSADQCOM; this
+// ALU port keeps Vulkan 1.1, subgroup-free). Duplicates are skipped and a
+// near-perfect match ends the search, so flat regions do one evaluation.
+//
+// Output uSel (rgba16f, half res): .xy winning vector (full-res px, F01),
+// .z cost (0..1 per-tap luma diff), .w 0.
+// ─────────────────────────────────────────────────────────────────────────────
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform SelU {
+    float flowScale;   // px per flow unit (1.0 after expand)
+    float t;           // temporal position of the generated frame (0.5 midpoint)
+    float pad0;
+    float pad1;
+} su;
+
+layout(binding = 32) uniform sampler2D uLumaPrev;   // half-res R8
+layout(binding = 33) uniform sampler2D uLumaCurr;   // half-res R8
+layout(binding = 34) uniform sampler2D uFlowFwd;    // F01 prev->curr, full-res px, full-res image
+layout(binding = 35) uniform sampler2D uFlowBwd;    // F10 curr->prev, full-res px
+
+layout(binding = 48, rgba16f) uniform writeonly image2D uSel;
+
+const float GOOD = 0.015;   // cost considered a perfect match (per-tap luma diff)
+const float SAME = 0.25;    // candidates closer than this (full-res px) are duplicates
+
+vec2 lumaDim;   // half-res luma dims in texels
+
+float tapA(vec2 p) { return texture(uLumaPrev, p / lumaDim).r; }
+float tapB(vec2 p) { return texture(uLumaCurr, p / lumaDim).r; }
+
+vec2 fwdAt(vec2 p)   { return texture(uFlowFwd, p / lumaDim).xy; }   // F01
+vec2 bwdF01(vec2 p)  { return -texture(uFlowBwd, p / lumaDim).xy; }   // F10 -> F01 convention
+
+// Mean per-tap luma diff of the 2x2 tap pair at both ends of candidate v.
+// P in half-res texels, v in full-res px -> half-res displacement is v*0.5.
+float cost(vec2 P, vec2 v) {
+    vec2 vh = v * 0.5 * su.flowScale;
+    vec2 a = P - su.t       * vh;
+    vec2 b = P + (1.0 - su.t) * vh;
+    vec2 lo = vec2(2.0), hi = lumaDim - vec2(2.0);
+    bool bad = any(lessThan(a, lo)) || any(greaterThan(a, hi))
+            || any(lessThan(b, lo)) || any(greaterThan(b, hi));
+    float e = 0.0;
+    for(int j = 0; j < 2; j++)
+    for(int i = 0; i < 2; i++) {
+        vec2 o = vec2(float(i), float(j)) - 0.5;
+        e += abs(tapA(a + o) - tapB(b + o));
+    }
+    return e * 0.25 + (bad ? 0.5 : 0.0);
+}
+
+vec2  best;
+float bestCost;
+
+void try_(vec2 P, vec2 v) {
+    if(bestCost < GOOD) return;
+    if(all(lessThan(abs(v - best), vec2(SAME)))) return;
+    float c = cost(P, v);
+    if(c < bestCost) { bestCost = c; best = v; }
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dim = imageSize(uSel);
+    if(gid.x >= dim.x || gid.y >= dim.y) return;
+
+    lumaDim = vec2(dim);
+    vec2 P = vec2(gid) + 0.5;
+
+    vec2 vF = fwdAt(P);
+    vec2 vB = bwdF01(P);
+
+    // Projections: where this half-res texel sat in prev / sits in cur.
+    vec2 pf = P - su.t * vF * 0.5;
+    vec2 pb = P + su.t * vB * 0.5;
+
+    best = vF;
+    bestCost = cost(P, best);
+    try_(P, vB);
+    try_(P, vec2(0.0));
+
+    // Neighbourhood candidates across occlusion edges (±4 half-res texels).
+    const vec2 N4[4] = vec2[4](vec2(4.0, 0.0), vec2(-4.0, 0.0), vec2(0.0, 4.0), vec2(0.0, -4.0));
+    for(int n = 0; n < 4; n++) {
+        try_(P, fwdAt(pf + N4[n]));
+        try_(P, bwdF01(pb + N4[n]));
+    }
+
+    imageStore(uSel, gid, vec4(best, bestCost, 0.0));
+}

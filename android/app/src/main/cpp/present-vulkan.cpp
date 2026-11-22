@@ -232,12 +232,13 @@ struct Presenter {
     FgImage fgFlowLv[2];                   // solved flow at level-3/level-2 dims (full-res px)
     FgImage fgFlowZero;                    // flat predictor for the coarsest level
     FgImage fgFwd, fgBwd;                  // full-res flow pair for wfg_synth
+    FgImage fgSel;                         // half-res select map (fg_sel): winning vector + cost
     VkRenderPass fgRenderPass = VK_NULL_HANDLE;
     VkFramebuffer fgFB[3] = {};            // one per fgColor triple-buffer slot
     VkDescriptorSetLayout fgSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout fgPipeLayout = VK_NULL_HANDLE;
     VkDescriptorPool fgDescPool = VK_NULL_HANDLE;
-    VkDescriptorSet fgSets[15] = {};
+    VkDescriptorSet fgSets[16] = {};
     // fgSets indices: 0 lumaP, 1 lumaC, 2-4 downsampleP L0->1..L2->3, 5-7 downsampleC,
     // 8 reduce, 9 prewarp L3, 10 prewarp L2, 11 flow L3, 12 flow L2, 13 expand, 14 synth.
     VkPipeline fgPipes[7] = {};            // luma, downsample, reduce, prewarp, flow, expand, synth
@@ -333,6 +334,7 @@ struct Presenter {
 #include "of3_flow_spv.h"
 #include "of3_expand_spv.h"
 #include "wfg_synth_spv.h"
+#include "fg_sel_spv.h"
 
 namespace {
 
@@ -1593,6 +1595,9 @@ int fgInit(Presenter* p, uint32_t w, uint32_t h)
                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
     if(fgCreateImage(p, &p->fgBwd, w, h, flowFmt,
                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
+    // select map: half res, one winning vector + match cost per 2x2 quad of pixels.
+    if(fgCreateImage(p, &p->fgSel, p->fgLumaP[1].w, p->fgLumaP[1].h, flowFmt,
+                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) != 0) return -1;
 
     // -- descriptor layout: identical to the standalone engine (see framegen-vulkan.cpp) --
     VkDescriptorSetLayoutBinding binds[9]{};
@@ -1624,25 +1629,25 @@ int fgInit(Presenter* p, uint32_t w, uint32_t h)
     sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;        sizes[0].descriptorCount = 2 * 15;
     sizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; sizes[1].descriptorCount = 4 * 15;
     sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;          sizes[2].descriptorCount = 2 * 15;
-    sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;        sizes[3].descriptorCount = 15;
+    sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;        sizes[3].descriptorCount = 16;
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 15;
+    dpci.maxSets = 16;
     dpci.poolSizeCount = 4;
     dpci.pPoolSizes = sizes;
     PV_TRY(vkCreateDescriptorPool(p->device, &dpci, nullptr, &p->fgDescPool));
 
-    VkDescriptorSetLayout layouts[15];
-    for(int i = 0; i < 15; i++) layouts[i] = p->fgSetLayout;
+    VkDescriptorSetLayout layouts[16];
+    for(int i = 0; i < 16; i++) layouts[i] = p->fgSetLayout;
     VkDescriptorSetAllocateInfo dsai{};
     dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     dsai.descriptorPool = p->fgDescPool;
-    dsai.descriptorSetCount = 15;
+    dsai.descriptorSetCount = 16;
     dsai.pSetLayouts = layouts;
     PV_TRY(vkAllocateDescriptorSets(p->device, &dsai, p->fgSets));
 
     // -- pipelines from the embedded SPIR-V --
-    const struct { const uint32_t* code; uint32_t words; const char* what; } blobs[7] = {
+    const struct { const uint32_t* code; uint32_t words; const char* what; } blobs[8] = {
         { of3_luma_spv,        of3_luma_spv_word_count,        "of3_luma" },
         { of3_downsample_spv,  of3_downsample_spv_word_count,  "of3_downsample" },
         { of3_gm_reduce_spv,   of3_gm_reduce_spv_word_count,   "of3_gm_reduce" },
@@ -1650,8 +1655,9 @@ int fgInit(Presenter* p, uint32_t w, uint32_t h)
         { of3_flow_spv,        of3_flow_spv_word_count,        "of3_flow" },
         { of3_expand_spv,      of3_expand_spv_word_count,      "of3_expand" },
         { wfg_synth_spv,       wfg_synth_spv_word_count,       "wfg_synth" },
+        { fg_sel_spv,          fg_sel_spv_word_count,          "fg_sel" },
     };
-    for(int i = 0; i < 7; i++) {
+    for(int i = 0; i < 8; i++) {
         VkShaderModule m = moduleFromSpv(p->device, blobs[i].code, blobs[i].words, blobs[i].what);
         if(!m) return -1;
         VkComputePipelineCreateInfo cpci{};
@@ -1845,9 +1851,16 @@ int fgInit(Presenter* p, uint32_t w, uint32_t h)
     fgWriteUbo(p, p->fgSets[14], 0, 48, 48);
     fgWriteImg(p, p->fgSets[14], 32, p->fgColor[2].view, false);
     fgWriteImg(p, p->fgSets[14], 33, p->fgColor[0].view, false);
-    // wfg_synth: uFlowFwd = F10 (curr->prev) = the NEGATED field = fgBwd.
-    fgWriteImg(p, p->fgSets[14], 34, p->fgBwd.view, false);
+    // wfg_synth (rewritten compose): binding 34 = the select map; 35 unused but kept bound.
+    fgWriteImg(p, p->fgSets[14], 34, p->fgSel.view, false);
     fgWriteImg(p, p->fgSets[14], 35, p->fgFwd.view, false);
+    // fg_sel: raw half-res luma pair + the expanded flow pair; out = fgSel.
+    fgWriteUbo(p, p->fgSets[15], 0, 160, 16);
+    fgWriteImg(p, p->fgSets[15], 32, p->fgLumaP[1].view, false);
+    fgWriteImg(p, p->fgSets[15], 33, p->fgLumaC[1].view, false);
+    fgWriteImg(p, p->fgSets[15], 34, p->fgFwd.view, false);
+    fgWriteImg(p, p->fgSets[15], 35, p->fgBwd.view, false);
+    fgWriteImg(p, p->fgSets[15], 48, p->fgSel.view, true);
     fgWriteImg(p, p->fgSets[14], 48, p->fgOut.view, true);
 
     // -- present-side blit set for fgOut (p->setLayout: binding 0 = curr) --
@@ -1940,6 +1953,7 @@ int fgInit(Presenter* p, uint32_t w, uint32_t h)
     for(int i = 0; i < 2; i++) toGeneral(p->fgCStab[i].image);
     toGeneral(p->fgFlowZero.image);
     for(int i = 0; i < 2; i++) toGeneral(p->fgFlowLv[i].image);
+    toGeneral(p->fgSel.image);
     toGeneral(p->fgFwd.image);
     toGeneral(p->fgBwd.image);
     vkCmdPipelineBarrier(p->fgCmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -2000,6 +2014,7 @@ void fgDestroy(Presenter* p)
     for(int i = 0; i < 2; i++) fgDestroyImage(p, &p->fgCStab[i]);
     fgDestroyImage(p, &p->fgFlowZero);
     for(int i = 0; i < 2; i++) fgDestroyImage(p, &p->fgFlowLv[i]);
+    fgDestroyImage(p, &p->fgSel);
     fgDestroyImage(p, &p->fgFwd);
     fgDestroyImage(p, &p->fgBwd);
     if(p->fgRenderPass) { vkDestroyRenderPass(p->device, p->fgRenderPass, nullptr); p->fgRenderPass = VK_NULL_HANDLE; }
@@ -2259,6 +2274,16 @@ void fgRunPair(Presenter* p, uint64_t seq, int ringSlot, int model, int range)
     fgDispatch(p, p->fgCmd, 5, p->fgSets[13],
                (p->fgFwd.w + 15) / 16, (p->fgFwd.h + 15) / 16);
     fgMemBarrier(p->fgCmd);
+    // Vector selection (RP6 scheme): winning candidate per half-res texel before compose.
+    fgDispatch(p, p->fgCmd, 7, p->fgSets[15],
+               (p->fgSel.w + 7) / 8, (p->fgSel.h + 7) / 8);
+    fgMemBarrier(p->fgCmd);
+    // SelU (bytes 160..176): flowScale + t; matches the compose position exactly.
+    {
+        float fs = (float)propInt("debug.pv.fgfs", 100) / 100.0f;
+        float sel[4] = { fs, 0.5f, 0.f, 0.f };
+        memcpy(p->fgUboMap + 160, sel, sizeof(sel));
+    }
     // SynthU: flowScale, alpha, beta, lambda, epsilon, photoScale, 2 pads, hudRect(disabled).
     {
         float fs = (float)propInt("debug.pv.fgfs", 100) / 100.0f;

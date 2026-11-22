@@ -68,7 +68,8 @@ set(FRAMEGEN_SHADERS
         of3_gm_prewarp
         of3_flow
         of3_expand
-        wfg_synth)
+        wfg_synth
+        fg_sel)
 
 file(MAKE_DIRECTORY "${SHADER_GEN_DIR}")
 
