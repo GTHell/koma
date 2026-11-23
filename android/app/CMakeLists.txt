@@ -24,6 +24,7 @@ add_library(chiaki-jni SHARED
         src/main/cpp/audio-output.cpp
         src/main/cpp/circular-fifo.hpp
         src/main/cpp/framegen-vulkan.cpp
+        src/main/cpp/hwme-probe.cpp
         src/main/cpp/present-vulkan.cpp)
 
 target_link_libraries(chiaki-jni chiaki-lib)
@@ -34,8 +35,15 @@ find_library(ANDROID_LIB_LOG log)
 find_library(ANDROID_LIB_MEDIANDK mediandk)
 find_library(ANDROID_LIB_ANDROID android)
 find_library(ANDROID_LIB_VULKAN vulkan)
+# EGL/GLESv3 are for the hardware motion-estimation path only: the Adreno 650 exposes
+# glTexEstimateMotionQCOM / glExtrapolateTex2DQCOM through GLES even though it does NOT expose
+# VK_QCOM_image_processing, and the hardware estimator is ~10x cheaper than our shader solver.
+# The video path itself stays Vulkan; this is a side context, not a replacement renderer.
+find_library(ANDROID_LIB_EGL EGL)
+find_library(ANDROID_LIB_GLESv3 GLESv3)
 target_link_libraries(chiaki-jni
-        "${ANDROID_LIB_LOG}" "${ANDROID_LIB_MEDIANDK}" "${ANDROID_LIB_ANDROID}" "${ANDROID_LIB_VULKAN}")
+        "${ANDROID_LIB_LOG}" "${ANDROID_LIB_MEDIANDK}" "${ANDROID_LIB_ANDROID}" "${ANDROID_LIB_VULKAN}"
+        "${ANDROID_LIB_EGL}" "${ANDROID_LIB_GLESv3}")
 
 find_package (oboe REQUIRED CONFIG)
 target_link_libraries(chiaki-jni oboe::oboe)

@@ -52,6 +52,16 @@ class VkPresenter(private val width: Int, private val height: Int, private val f
         private external fun nativeSupported(): Boolean
 
         /**
+         * One-shot diagnostic for the Adreno hardware motion estimator. Resolves
+         * glTexEstimateMotionQCOM / glExtrapolateTex2DQCOM through a private surfaceless GLES
+         * context and runs a known-shift self test. Returns a bitmask:
+         * 1=context, 2=ME call resolved, 4=field read, 8=vector matched the known shift,
+         * 16=extrapolate resolved, 32=extrapolate produced an image.
+         * Safe to call while streaming: it owns its own context and touches no stream state.
+         */
+        external fun nativeHwMotionProbe(): Int
+
+        /**
          * 0 = AHB ImageReader source (zero-copy; broken on UBWC-decoding drivers), 1 = decoder
          * buffer-source (one CPU copy of the linear frame into a Vulkan-owned image). Matches
          * the native debug.pv.src prop, default 1 on this device.

@@ -466,6 +466,20 @@ int createInstanceAndDevice(Presenter* p)
     vkEnumerateDeviceExtensionProperties(p->phys, nullptr, &dn, nullptr);
     std::vector<VkExtensionProperties> avail(dn);
     vkEnumerateDeviceExtensionProperties(p->phys, nullptr, &dn, avail.data());
+    // Capability report for the QCOM hardware block matcher (the reference RP6 frame-gen
+    // layer estimates motion with textureBlockMatchSADQCOM in the texture unit instead of
+    // shader ALU search - 2.1 ms for the whole chain at 1080p). Whether THIS Adreno 650
+    // driver exposes it decides if that path is even available to us, so log the answer
+    // rather than assuming either way.
+    {
+        bool hasIP = false, hasBM = false;
+        for(uint32_t i = 0; i < dn; i++) {
+            if(strcmp(avail[i].extensionName, "VK_QCOM_image_processing") == 0) hasIP = true;
+            if(strcmp(avail[i].extensionName, "VK_QCOM_image_processing2") == 0) hasBM = true;
+        }
+        PV_LOGI("caps: VK_QCOM_image_processing=%d VK_QCOM_image_processing2=%d (of %u device extensions)",
+                hasIP ? 1 : 0, hasBM ? 1 : 0, dn);
+    }
     std::vector<const char*> enable;
     for(const char* w : want) {
         bool ok = false;
@@ -3331,6 +3345,10 @@ void renderLoop(Presenter* p)
 // ---------------------------------------------------------------------------------------------
 // JNI
 // ---------------------------------------------------------------------------------------------
+// Defined in hwme-probe.cpp (GLES, no Vulkan). See that file for why the hardware estimator
+// matters: the Adreno 650 exposes it through GLES only, not VK_QCOM_image_processing.
+extern "C" int hwmeSelfTest(int knownShiftX, int knownShiftY, int texW, int texH);
+
 extern "C" {
 
 static jboolean pv_supported_impl(void);
@@ -3427,6 +3445,18 @@ Java_com_metallic_chiaki_stream_VkPresenter_nativeCreate(JNIEnv* env, jobject, j
     p->srcMode = propInt("debug.pv.src", 1);
     PV_LOGI("frame source mode: %s", p->srcMode == 0 ? "AHB import" : "decoder buffer");
 
+    // One-shot hardware motion-estimation capability probe. Off unless asked for, because it
+    // creates its own GLES context and is a diagnostic, not a per-frame path. This is how we
+    // find out whether the Adreno texture unit can replace our 7-8 ms shader flow solve.
+    if(propInt("debug.pv.hwme", 0) != 0) {
+        PV_LOGI("hwme: running hardware motion-estimation probe");
+        int r = hwmeSelfTest(8, 4, 1280, 720);
+        PV_LOGI("hwme: RESULT=0x%x (1=ctx 2=ME 4=field 8=vector-ok 16=extrap 32=extrap-img)", r);
+        if(r & 8) PV_LOGI("hwme: hardware motion estimation VERIFIED on this GPU");
+        else if(r & 4) PV_LOGI("hwme: ME call works but vector did not match the known shift");
+        else if(r & 2) PV_LOGI("hwme: ME entry point present but no usable field");
+        else PV_LOGI("hwme: no hardware motion estimation available");
+    }
     p->ready = true;
     p->running.store(true);
     p->renderThread = std::thread(renderLoop, p);
@@ -3443,6 +3473,17 @@ Java_com_metallic_chiaki_stream_VkPresenter_nativeSetFgMode(JNIEnv*, jobject, jl
     if(!p) return;
     p->fgAppMode.store((int)mode, std::memory_order_relaxed);
     PV_LOGI("frame gen mode from app: %d", (int)mode);
+}
+
+// Hardware Adreno motion-estimation probe (defined in hwme-probe.cpp).
+// Bitmask: 1=GLES context, 2=glTexEstimateMotionQCOM resolved, 4=motion field read,
+// 8=vector matched a known synthetic shift, 16=glExtrapolateTex2DQCOM resolved,
+// 32=extrapolation produced a non-black image. Creates and destroys its own surfaceless EGL
+// context, so calling it during a stream cannot disturb the present path.
+JNIEXPORT jint JNICALL
+Java_com_metallic_chiaki_stream_VkPresenter_nativeHwMotionProbe(JNIEnv*, jclass)
+{
+    return (jint)hwmeSelfTest(8, 4, 1280, 720);
 }
 
 // App settings -> presenter tuning (sharpening x100, chase on/off, grid-lock on/off).
