@@ -2,6 +2,7 @@ package com.metallic.chiaki.session
 
 import android.content.Context
 import android.hardware.*
+import android.util.Log
 import android.view.*
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleObserver
@@ -9,10 +10,35 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.OnLifecycleEvent
 import com.metallic.chiaki.common.Preferences
 import com.metallic.chiaki.lib.ControllerState
+import kotlin.math.hypot
+import kotlin.math.pow
 
 class StreamInput(val context: Context, val preferences: Preferences)
 {
 	var controllerStateChangedCallback: ((ControllerState) -> Unit)? = null
+
+	private var stickCurveLogged = false
+
+	/**
+	 * Radial stick shaping, identical to the stickd evdev shim profile tuned on the Retroid
+	 * Pocket Flip 2: deadzone, gamma, output floor (inner) and outer scale, applied in polar
+	 * form so a diagonal stays at the same magnitude as a cardinal push.
+	 *   r  = hypot(x, y)
+	 *   r <= deadzone -> 0
+	 *   u  = ((r - deadzone) / (1 - deadzone)) ** gamma
+	 *   u  = inner + u * (1 - inner) * outerscale
+	 *   out = (x, y) * (u / r)
+	 */
+	private fun shapeStick(x: Float, y: Float, deadzone: Float, gamma: Float, inner: Float, outerscale: Float): FloatArray
+	{
+		val r = hypot(x, y)
+		if(r <= deadzone)
+			return floatArrayOf(0f, 0f)
+		val t = ((r - deadzone) / (1f - deadzone)).coerceAtMost(1f)
+		val u = inner + t.pow(gamma) * (1f - inner) * outerscale
+		val s = u / r
+		return floatArrayOf((x * s).coerceIn(-1f, 1f), (y * s).coerceIn(-1f, 1f))
+	}
 
 	val controllerState: ControllerState get()
 	{
@@ -191,10 +217,32 @@ class StreamInput(val context: Context, val preferences: Preferences)
 			return false
 		fun Float.signedAxis() = (this * Short.MAX_VALUE).toInt().toShort()
 		fun Float.unsignedAxis() = (this * UByte.MAX_VALUE.toFloat()).toUInt().toUByte()
-		motionControllerState.leftX = event.getAxisValue(MotionEvent.AXIS_X).signedAxis()
-		motionControllerState.leftY = event.getAxisValue(MotionEvent.AXIS_Y).signedAxis()
-		motionControllerState.rightX = event.getAxisValue(MotionEvent.AXIS_Z).signedAxis()
-		motionControllerState.rightY = event.getAxisValue(MotionEvent.AXIS_RZ).signedAxis()
+		var leftX = event.getAxisValue(MotionEvent.AXIS_X)
+		var leftY = event.getAxisValue(MotionEvent.AXIS_Y)
+		var rightX = event.getAxisValue(MotionEvent.AXIS_Z)
+		var rightY = event.getAxisValue(MotionEvent.AXIS_RZ)
+		// Flip 2 stick response curve: the same radial profile as the stickd evdev shim tuned
+		// on this device (deadzone 0.0, gamma 0.8, inner 0.27, outerscale 1.0). Shaped here,
+		// before quantising, so only the physical controller is affected — the touch overlay
+		// writes its own values and is merged later in `controllerState`.
+		if(preferences.stickCurveEnabled) {
+			val shapedLeft = shapeStick(leftX, leftY, preferences.stickCurveDeadzone,
+				preferences.stickCurveGamma, preferences.stickCurveInner, preferences.stickCurveOuterscale)
+			leftX = shapedLeft[0]
+			leftY = shapedLeft[1]
+			val shapedRight = shapeStick(rightX, rightY, preferences.stickCurveDeadzone,
+				preferences.stickCurveGamma, preferences.stickCurveInner, preferences.stickCurveOuterscale)
+			rightX = shapedRight[0]
+			rightY = shapedRight[1]
+			if(!stickCurveLogged) {
+				stickCurveLogged = true
+				Log.i("StreamInput", "stick curve: inner=${preferences.stickCurveInner} gamma=${preferences.stickCurveGamma} deadzone=${preferences.stickCurveDeadzone} outerscale=${preferences.stickCurveOuterscale}")
+			}
+		}
+		motionControllerState.leftX = leftX.signedAxis()
+		motionControllerState.leftY = leftY.signedAxis()
+		motionControllerState.rightX = rightX.signedAxis()
+		motionControllerState.rightY = rightY.signedAxis()
 		// Triggers: several pads report them on AXIS_LTRIGGER/RTRIGGER, others (racing wheels,
 		// many gamepads in XInput mode) on AXIS_BRAKE/AXIS_GAS. Read both and take whichever
 		// the device actually populates - reading only the first pair left those pads dead.

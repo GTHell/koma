@@ -100,6 +100,39 @@ class Preferences(context: Context)
 		get() = sharedPreferences.getBoolean(swapCrossMoonKey, false)
 		set(value) { sharedPreferences.edit().putBoolean(swapCrossMoonKey, value).apply() }
 
+	// --- Flip 2 stick response curve ---
+	// Same radial profile as the stickd evdev shim tuned on the Retroid Pocket Flip 2:
+	// deadzone 0.0, gamma 0.8, inner 0.27, outerscale 1.0. Applied to the physical pad's sticks
+	// in StreamInput before quantising; the touch overlay path is untouched.
+	val stickCurveEnabledKey get() = resources.getString(R.string.preferences_stick_curve_enabled_key)
+	var stickCurveEnabled
+		get() = sharedPreferences.getBoolean(stickCurveEnabledKey, true)
+		set(value) { sharedPreferences.edit().putBoolean(stickCurveEnabledKey, value).apply() }
+
+	/** Centre slop ignored before the curve, percent 0..40. */
+	val stickCurveDeadzoneKey get() = resources.getString(R.string.preferences_stick_curve_deadzone_key)
+	var stickCurveDeadzonePercent: Int
+		get() = sharedPreferences.getInt(stickCurveDeadzoneKey, 0).coerceIn(0, 40)
+		set(value) { sharedPreferences.edit().putInt(stickCurveDeadzoneKey, value.coerceIn(0, 40)).apply() }
+	val stickCurveDeadzone get() = stickCurveDeadzonePercent / 100f
+
+	/** Mid-stroke exponent, percent 50..150 (100 = linear). */
+	val stickCurveGammaKey get() = resources.getString(R.string.preferences_stick_curve_gamma_key)
+	var stickCurveGammaPercent: Int
+		get() = sharedPreferences.getInt(stickCurveGammaKey, 80).coerceIn(50, 150)
+		set(value) { sharedPreferences.edit().putInt(stickCurveGammaKey, value.coerceIn(50, 150)).apply() }
+	val stickCurveGamma get() = stickCurveGammaPercent / 100f
+
+	/** Output floor the moment the stick leaves centre, percent 0..40. */
+	val stickCurveInnerKey get() = resources.getString(R.string.preferences_stick_curve_inner_key)
+	var stickCurveInnerPercent: Int
+		get() = sharedPreferences.getInt(stickCurveInnerKey, 27).coerceIn(0, 40)
+		set(value) { sharedPreferences.edit().putInt(stickCurveInnerKey, value.coerceIn(0, 40)).apply() }
+	val stickCurveInner get() = stickCurveInnerPercent / 100f
+
+	/** Speed at full deflection. Fixed at 1.0: the tuned profile never moved it. */
+	val stickCurveOuterscale get() = 1.0f
+
 	val resolutionKey get() = resources.getString(R.string.preferences_resolution_key)
 	var resolution
 		get() = sharedPreferences.getString(resolutionKey, resolutionDefault.value)?.let { value ->

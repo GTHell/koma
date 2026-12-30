@@ -52,6 +52,41 @@
     </PreferenceCategory>
 
     <PreferenceCategory
+        app:key="category_stick"
+        app:title="Controller sticks">
+        <SwitchPreference
+            app:key="@string/preferences_stick_curve_enabled_key"
+            app:title="@string/preferences_stick_curve_enabled_title"
+            app:summary="@string/preferences_stick_curve_enabled_summary"
+            app:defaultValue="true"
+            app:icon="@drawable/ic_gamepad"/>
+
+        <SeekBarPreference
+            app:key="@string/preferences_stick_curve_inner_key"
+            app:title="@string/preferences_stick_curve_inner_title"
+            app:summary="@string/preferences_stick_curve_inner_summary"
+            app:min="0"
+            android:max="40"
+            app:defaultValue="27"/>
+
+        <SeekBarPreference
+            app:key="@string/preferences_stick_curve_gamma_key"
+            app:title="@string/preferences_stick_curve_gamma_title"
+            app:summary="@string/preferences_stick_curve_gamma_summary"
+            app:min="50"
+            android:max="150"
+            app:defaultValue="80"/>
+
+        <SeekBarPreference
+            app:key="@string/preferences_stick_curve_deadzone_key"
+            app:title="@string/preferences_stick_curve_deadzone_title"
+            app:summary="@string/preferences_stick_curve_deadzone_summary"
+            app:min="0"
+            android:max="40"
+            app:defaultValue="0"/>
+    </PreferenceCategory>
+
+    <PreferenceCategory
         app:key="category_stream"
         app:title="@string/preferences_category_title_stream">
         <ListPreference

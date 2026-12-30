@@ -37,6 +37,7 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 		preferences.frameGenChaseKey -> preferences.frameGenChase
 		preferences.frameGenGridlockKey -> preferences.frameGenGridlock
 		preferences.onScreenControlsEnabledKey -> preferences.onScreenControlsEnabled
+		preferences.stickCurveEnabledKey -> preferences.stickCurveEnabled
 		else -> defValue
 	}
 
@@ -54,6 +55,7 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 			preferences.frameGenChaseKey -> preferences.frameGenChase = value
 			preferences.frameGenGridlockKey -> preferences.frameGenGridlock = value
 			preferences.onScreenControlsEnabledKey -> preferences.onScreenControlsEnabled = value
+			preferences.stickCurveEnabledKey -> preferences.stickCurveEnabled = value
 		}
 	}
 
@@ -62,6 +64,9 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 	override fun getInt(key: String, defValue: Int) = when(key)
 	{
 		preferences.sharpnessIntensityKey -> (preferences.sharpnessIntensity * 100f).toInt()
+		preferences.stickCurveInnerKey -> preferences.stickCurveInnerPercent
+		preferences.stickCurveGammaKey -> preferences.stickCurveGammaPercent
+		preferences.stickCurveDeadzoneKey -> preferences.stickCurveDeadzonePercent
 		else -> defValue
 	}
 
@@ -70,6 +75,9 @@ class DataStore(val preferences: Preferences): PreferenceDataStore()
 		when(key)
 		{
 			preferences.sharpnessIntensityKey -> preferences.sharpnessIntensity = value / 100f
+			preferences.stickCurveInnerKey -> preferences.stickCurveInnerPercent = value
+			preferences.stickCurveGammaKey -> preferences.stickCurveGammaPercent = value
+			preferences.stickCurveDeadzoneKey -> preferences.stickCurveDeadzonePercent = value
 		}
 	}
 

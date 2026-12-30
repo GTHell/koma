@@ -88,6 +88,14 @@
     <string name="preferences_codec_title_h265">H265 (PS5 only)</string>
     <string name="preferences_swap_cross_moon_title">Swap Cross/Moon and Box/Pyramid Buttons</string>
     <string name="preferences_swap_cross_moon_summary">Swap face buttons if default mapping is incorrect (e.g. for 8BitDo controllers)</string>
+    <string name="preferences_stick_curve_enabled_title">Stick response curve (Flip 2)</string>
+    <string name="preferences_stick_curve_enabled_summary">Radial deadzone + gamma + inner floor tuned on the Retroid Pocket Flip 2. Applied to the physical controller\'s sticks before the values are sent. Off = raw stick passthrough.</string>
+    <string name="preferences_stick_curve_inner_title">Stick curve: inner floor</string>
+    <string name="preferences_stick_curve_inner_summary">Output floor the instant the stick leaves centre, percent. 27 clears a downstream dead zone; raise for a snappier first flick, lower for finer micro-aim</string>
+    <string name="preferences_stick_curve_gamma_title">Stick curve: gamma</string>
+    <string name="preferences_stick_curve_gamma_summary">Mid-stroke response, percent (100 = linear). 80 = softer centre, finer aim; lower tracks faster but gets twitchy</string>
+    <string name="preferences_stick_curve_deadzone_title">Stick curve: deadzone</string>
+    <string name="preferences_stick_curve_deadzone_summary">Centre slop ignored before the curve, percent. 0 keeps everything the pad reports</string>
     <string name="preferences_rumble_enabled_title">Rumble</string>
     <string name="preferences_rumble_enabled_summary">Use phone vibration motor for rumble</string>
     <string name="preferences_motion_enabled_title">Motion</string>
@@ -117,6 +125,10 @@
     <string name="preferences_import_settings_key">import_settings</string>
     <string name="preferences_export_settings_key">export_settings</string>
     <string name="preferences_swap_cross_moon_key">swap_cross_moon</string>
+    <string name="preferences_stick_curve_enabled_key">stick_curve_enabled</string>
+    <string name="preferences_stick_curve_inner_key">stick_curve_inner</string>
+    <string name="preferences_stick_curve_gamma_key">stick_curve_gamma</string>
+    <string name="preferences_stick_curve_deadzone_key">stick_curve_deadzone</string>
     <string name="preferences_resolution_key">stream_resolution</string>
     <string name="preferences_fps_key">stream_fps</string>
     <string name="preferences_bitrate_key">stream_bitrate</string>
